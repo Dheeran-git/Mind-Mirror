@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from . import risk_engine, sca
+from . import code_quality, risk_engine, sca
 from .github import _auth_headers, _safe_json, GithubError
 
 log = logging.getLogger("mindmirror.visualize")
@@ -914,6 +914,11 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
     ]
 
     sbom = extract_sbom(contents)
+    try:
+        quality = code_quality.analyze_repo(contents, lang_of)
+    except Exception as e:  # noqa: BLE001 - metrics must never fail the scan
+        log.warning("visualize: code-quality analysis failed: %s: %s", type(e).__name__, e)
+        quality = None
     return {
         "repo": f"{owner}/{repo}",
         "branch": branch,
@@ -930,4 +935,6 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
         # Known vulnerabilities in the declared dependencies (OSV.dev, or the
         # bundled snapshot when it can't be reached).
         "sca": await sca.scan(sbom),
+        # Complexity, documentation, antipatterns and duplication.
+        "quality": quality,
     }
