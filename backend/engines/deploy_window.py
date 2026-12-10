@@ -5,7 +5,13 @@ from datetime import datetime, timedelta
 
 
 def _classify_fix(vulnerabilities: list[dict]) -> tuple[str, str]:
-    """Return (complexity, preview). Complexity: simple | environment | refactor | dependency | none."""
+    """Return (complexity, preview) for the worst finding.
+
+    Complexity: simple | environment | refactor | dependency | none. Only
+    "simple" and "environment" fixes are mechanical enough to be applied
+    automatically under a tight deadline, so they are reserved for changes
+    that are one line and cannot alter what the code is meant to do.
+    """
     if not vulnerabilities:
         return ("none", "")
     top = vulnerabilities[0]
@@ -24,13 +30,30 @@ def _classify_fix(vulnerabilities: list[dict]) -> tuple[str, str]:
         )
     if "dependency" in cat or "outdated" in title or "cve" in title:
         return ("dependency", "# bump the package version and run the test suite")
+    if cat == "crypto":
+        if "random" in title:
+            return ("simple", "token = secrets.token_urlsafe(32)")
+        if "verification" in title or "tls" in title:
+            return ("simple", "requests.get(url, timeout=5)  # certificate verification left on")
+        if "hash" in title:
+            return ("simple", "hashlib.sha256(data.encode('utf-8')).hexdigest()")
+        return ("refactor", "# switch to an authenticated cipher such as AES-GCM")
+    if cat == "config" and "debug" in title:
+        return ("environment", 'app.run(debug=os.environ.get("APP_DEBUG") == "1")')
+    if cat == "deserialization":
+        return ("refactor", "# load the data as JSON, or with yaml.safe_load, instead of executing it")
+    if cat == "xss":
+        return ("refactor", "# escape the value, or set textContent instead of HTML")
+    if cat == "path-traversal":
+        return ("refactor", "# resolve the path and check it stays inside the allowed directory")
+    if cat == "ssrf":
+        return ("refactor", "# allow-list the hosts this code may call")
+    if cat == "iac":
+        return ("refactor", "# tighten the manifest: drop privileges, pin the image tag")
     if "rce" in cat or "exec" in title or "eval" in title:
         return ("refactor", "# replace dynamic execution with an explicit dispatch table")
-    if "crypto" in cat:
-        return (
-            "simple",
-            "hashlib.sha256(data.encode('utf-8')).hexdigest()",
-        )
+    if "shell" in title or "command" in title:
+        return ("refactor", "# pass the command as an argument list, without a shell")
     return ("refactor", "# multi-line refactor required — not a one-liner")
 
 
