@@ -29,7 +29,7 @@ def main() -> int:
     scenarios = get("/api/scenarios")["scenarios"]
     print(f"# {len(scenarios)} scenarios\n", flush=True)
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     failures = 0
     for s in scenarios:
         push_time = now + datetime.timedelta(minutes=s["push_time_offset_min"])

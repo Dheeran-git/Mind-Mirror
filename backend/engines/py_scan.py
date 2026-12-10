@@ -28,6 +28,7 @@ import ast
 import io
 import re
 import tokenize
+import warnings
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -80,7 +81,11 @@ _RANDOM_FUNCS = {"random", "randint", "randrange", "choice", "choices", "getrand
 def parse(code: str) -> ast.Module | None:
     """The syntax tree, or None when the text is not Python that parses."""
     try:
-        return ast.parse(code)
+        with warnings.catch_warnings():
+            # the code being scanned may use invalid escapes and the like;
+            # that is its problem, not something to print from here
+            warnings.simplefilter("ignore")
+            return ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 

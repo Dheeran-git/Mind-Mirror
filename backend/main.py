@@ -41,6 +41,7 @@ from .schemas import (
     HistoryEntry,
     SarifAnalyzeRequest,
 )
+from .engines.clock import utcnow
 
 log = logging.getLogger("mindmirror.api")
 
@@ -229,7 +230,7 @@ def health() -> dict:
         "scenario_llm": config.SCENARIO_LLM,
         "github_enabled": config.GITHUB_ENABLED,
         "rl_exploring": config.RL_EXPLORE,
-        "time": datetime.utcnow().isoformat() + "Z",
+        "time": utcnow().isoformat() + "Z",
     }
 
 
@@ -371,7 +372,7 @@ async def _decide(
 
     # 9. history entry
     entry = {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utcnow().isoformat(),
         "action": final_action,
         "author": author,
         "branch": branch,
@@ -412,7 +413,7 @@ async def _decide(
 async def analyze(req: AnalyzeRequest) -> dict:
     t0 = time.perf_counter()
     code = req.code or ""
-    push_time = req.push_time or datetime.utcnow()
+    push_time = req.push_time or utcnow()
     deadline = req.deadline or (push_time + timedelta(hours=8))
 
     risk_result = risk_engine.scan(code)
@@ -429,7 +430,7 @@ async def analyze_sarif(req: SarifAnalyzeRequest) -> dict:
     """Ingest SARIF scanner output, triage it (dedup + drop suppressed), and
     run the survivors through the same dual-agent decision pipeline."""
     t0 = time.perf_counter()
-    push_time = req.push_time or datetime.utcnow()
+    push_time = req.push_time or utcnow()
     deadline = req.deadline or (push_time + timedelta(hours=8))
 
     try:

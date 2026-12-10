@@ -21,7 +21,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-from . import sca
+from . import py_scan, sca
 from .risk_engine import RiskResult
 
 MAX_FUNCTION_NODES = 8
@@ -147,9 +147,8 @@ def _strip_comment(line: str) -> str:
 def _python_structure(code: str) -> tuple[list[Func], set[int], set[str], set[str]] | None:
     """(functions, lines that are only docstrings, names referenced anywhere,
     names in __all__) for Python that parses; None otherwise."""
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError):
+    tree = py_scan.parse(code)
+    if tree is None:
         return None
 
     imported: set[str] = set()

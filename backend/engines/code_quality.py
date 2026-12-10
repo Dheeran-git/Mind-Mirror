@@ -61,6 +61,8 @@ import re
 import tokenize
 from pathlib import PurePosixPath
 
+from . import py_scan
+
 SOURCE_LANGS: frozenset[str] = frozenset({
     "python", "javascript", "typescript", "go", "rust", "java", "ruby", "php",
     "csharp", "c", "cpp", "solidity", "shell",
@@ -390,9 +392,8 @@ def _py_antipatterns(tree: ast.AST, path: str, code: str, lines: list[str]) -> l
 
 
 def _analyze_python(path: str, code: str, lines: list[str]) -> dict | None:
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    tree = py_scan.parse(code)
+    if tree is None:
         return None
 
     functions: list[dict] = []

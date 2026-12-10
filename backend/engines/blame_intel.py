@@ -5,6 +5,7 @@ import json
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
+from .clock import utcnow
 
 _LOCK = threading.RLock()
 
@@ -37,7 +38,7 @@ def lookup(path: Path, author: str, vuln_type: str) -> dict:
     with _LOCK:
         data = _load(path)
         entries = data.get("entries", [])
-        cutoff = datetime.utcnow() - timedelta(days=30)
+        cutoff = utcnow() - timedelta(days=30)
         # Count exact author+vuln_type matches in the last 30 days
         recent = [
             e
@@ -73,7 +74,7 @@ def record(
         entries = data.get("entries", [])
         entries.append(
             {
-                "ts": datetime.utcnow().isoformat(),
+                "ts": utcnow().isoformat(),
                 "author": author,
                 "branch": branch,
                 "vuln_type": vuln_type,
@@ -107,7 +108,7 @@ def seed_entries(now: datetime | None = None) -> list[dict]:
     from . import risk_engine  # here, not at import: only seeding needs the rule titles
 
     titles = {rule[0]: rule[1] for rule in risk_engine._RULES}
-    now = now or datetime.utcnow()
+    now = now or utcnow()
     rows = sorted(_SEED_ROWS, key=lambda r: -r[1])  # oldest first, like a real log
     return [
         {
@@ -133,7 +134,7 @@ def all_authors(path: Path) -> list[dict]:
         data = _load(path)
         entries = data.get("entries", [])
         by_author: dict[str, dict] = {}
-        cutoff = datetime.utcnow() - timedelta(days=30)
+        cutoff = utcnow() - timedelta(days=30)
         for e in entries:
             if _ts(e.get("ts")) < cutoff:
                 continue
