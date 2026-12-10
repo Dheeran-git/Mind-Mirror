@@ -399,15 +399,27 @@ async def _osv_lookup(packages: list[dict]) -> tuple[dict[int, list[dict]], bool
 
         gate = asyncio.Semaphore(10)
 
+        missed = 0
+
         async def fetch(vid: str) -> None:
+            # One advisory that cannot be read must not cost the whole lookup:
+            # it is left out, and the report is marked incomplete.
+            nonlocal missed
             async with gate:
-                r = await client.get(f"/v1/vulns/{vid}")
-                r.raise_for_status()
-                data = r.json()
+                try:
+                    r = await client.get(f"/v1/vulns/{vid}")
+                    r.raise_for_status()
+                    data = r.json()
+                except (httpx.HTTPError, ValueError):
+                    missed += 1
+                    return
                 if isinstance(data, dict) and data.get("id"):
                     _record_cache[vid] = data
 
         await asyncio.gather(*[fetch(v) for v in wanted])
+        if wanted and missed == len(wanted):
+            raise httpx.ConnectError("no advisory details could be read from OSV.dev")
+        truncated = truncated or missed > 0
 
     records_for = {
         idx: [_record_cache[v] for v in ids if v in _record_cache]
