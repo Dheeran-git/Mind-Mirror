@@ -5,12 +5,15 @@
   "description": "Autonomous CI/CD decision engine — MindMirror",
   "scripts": {
     "setup": "node scripts/run_setup.mjs",
+    "preflight": "node scripts/run_python.mjs -m backend.preflight",
     "dev": "concurrently -n backend,frontend -c magenta,cyan \"npm:dev:backend\" \"npm:dev:frontend\"",
     "dev:backend": "node scripts/run_backend.mjs",
     "dev:frontend": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
     "start": "node scripts/run_start.mjs",
+    "test": "node scripts/run_python.mjs -m pytest backend/tests -q",
     "test:scenarios": "node scripts/run_smoke.mjs",
+    "reset-demo": "node scripts/run_python.mjs -m backend.preflight --offline --reset",
     "typecheck": "npm --prefix frontend run typecheck"
   },
   "devDependencies": {

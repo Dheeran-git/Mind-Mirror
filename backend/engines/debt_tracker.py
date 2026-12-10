@@ -53,7 +53,7 @@ def read(path: Path) -> dict:
             "delta": 0,
             "requires_human": score >= _THRESHOLD,
             "threshold": _THRESHOLD,
-            "rolling_30d": data.get("history", [])[-30:],
+            "rolling_30d": [int(h.get("score", 0)) for h in data.get("history", [])[-30:]],
         }
 
 

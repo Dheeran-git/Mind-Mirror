@@ -1,8 +1,10 @@
 """MindMirror FastAPI server."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -56,9 +58,22 @@ app.add_middleware(
 )
 
 
+DEBT_START = 28
+
+# history.json is read and written from both the event loop and the worker
+# threads FastAPI uses for plain `def` endpoints.
+_HISTORY_LOCK = threading.RLock()
+
+
 def _ensure_data_seeded() -> None:
+    """Create the runtime state files a fresh clone doesn't have yet. Files
+    that already exist are left alone."""
     if not config.HISTORY_PATH.exists():
         config.HISTORY_PATH.write_text('{"entries": []}', encoding="utf-8")
+    if not config.BLAME_PATH.exists():
+        blame_intel.seed(config.BLAME_PATH)
+    if not config.DEBT_PATH.exists():
+        debt_tracker.reset(config.DEBT_PATH, to=DEBT_START)
 
 
 _ensure_data_seeded()
@@ -71,43 +86,137 @@ def _load_scenarios() -> list[dict]:
 
 
 def _load_history() -> list[dict]:
-    if not config.HISTORY_PATH.exists():
-        return []
-    try:
-        return json.loads(config.HISTORY_PATH.read_text(encoding="utf-8")).get("entries", [])
-    except Exception:
-        return []
+    with _HISTORY_LOCK:
+        if not config.HISTORY_PATH.exists():
+            return []
+        try:
+            return json.loads(config.HISTORY_PATH.read_text(encoding="utf-8")).get("entries", [])
+        except Exception:
+            return []
 
 
 def _save_history(entries: list[dict]) -> None:
-    config.HISTORY_PATH.write_text(
-        json.dumps({"entries": entries[-100:]}, indent=2), encoding="utf-8"
-    )
+    with _HISTORY_LOCK:
+        config.HISTORY_PATH.write_text(
+            json.dumps({"entries": entries[-100:]}, indent=2), encoding="utf-8"
+        )
+
+
+def _append_history(entry: dict) -> None:
+    with _HISTORY_LOCK:
+        entries = _load_history()
+        entries.append(entry)
+        _save_history(entries)
+
+
+# A staged rollout needs this much room before the deadline to be worth offering.
+STAGED_ROLLOUT_MIN_HOURS = 14
+
+
+def _time_left(hours: float) -> str:
+    if hours < 1:
+        minutes = max(0, round(hours * 60))
+        return f"{minutes} minute{'' if minutes == 1 else 's'}"
+    value = f"{hours:.1f}".rstrip("0").rstrip(".")
+    return f"{value} hour{'' if value == '1' else 's'}"
+
+
+def final_decision(agent_action: str, window: dict, risk: dict) -> dict:
+    """Reconcile the agents' verdict with the deployment window.
+
+    Returns {"action", "source", "reason"}: what finally happens, which part of
+    the system decided it ("safety", "window" or "agents"), and why in plain
+    words. Rules, first match wins:
+
+    1. A secret is exposed → BLOCK, always.
+    2. Tight deadline (under 2 hours):
+       a. the window blocks → BLOCK;
+       b. the agents block a critical finding → BLOCK (no deadline excuses it);
+       c. the window found a mechanical one-line fix → AUTO_FIX, even over an
+          agents' block, because applying the fix removes the risk;
+       d. otherwise the stricter of the window's action and the agents' verdict.
+    3. Comfortable deadline:
+       a. the agents block, or the window blocks → BLOCK;
+       b. 14+ hours left, the window offers a staged rollout and the finding
+          is not critical → ship through the window;
+       c. otherwise the agents' verdict.
+    """
+    win_action = window["action"]
+    hours = float(window.get("hours_available", 0) or 0)
+    left = _time_left(hours)
+    score = risk["risk_score"]
+
+    def out(action: str, source: str, reason: str) -> dict:
+        return {"action": action, "source": source, "reason": reason}
+
+    if risk["exposed_secrets"]:
+        return out(
+            "BLOCK_BUILD", "safety",
+            "A secret is exposed in this code, so the build is blocked whatever "
+            "the agents or the deadline say. Rotate the secret before retrying.",
+        )
+
+    if window["mode"] == "tight":
+        if win_action == "BLOCK_BUILD":
+            return out("BLOCK_BUILD", "window", f"Only {left} to the deadline. {window['reasoning']}")
+        if agent_action == "BLOCK_BUILD" and risk["severity"] == "critical":
+            return out(
+                "BLOCK_BUILD", "agents",
+                f"The agents block this critical finding. With {left} to the deadline "
+                "there is no time to verify a fix, so it does not ship.",
+            )
+        if win_action == "AUTO_FIX":
+            reason = (
+                f"Only {left} to the deadline and the fix is a known one-line change, "
+                "so it is applied automatically and the push goes ahead."
+            )
+            if agent_action == "BLOCK_BUILD":
+                reason += " Applying the fix removes the risk the agents wanted to block."
+            return out("AUTO_FIX", "window", reason)
+        if arbiter.caution(agent_action) > arbiter.caution(win_action):
+            return out(
+                agent_action, "agents",
+                f"Only {left} to the deadline. The deadline rule alone would allow {win_action}, "
+                f"but the agents' verdict ({agent_action}) is stricter, so it stands.",
+            )
+        return out(win_action, "window", f"Only {left} to the deadline. {window['reasoning']}")
+
+    if agent_action == "BLOCK_BUILD":
+        return out(
+            "BLOCK_BUILD", "agents",
+            "The agents' verdict is to block. A deployment window is never offered "
+            "for a change the agents block.",
+        )
+    if win_action == "BLOCK_BUILD":
+        return out(
+            "BLOCK_BUILD", "window",
+            f"Risk score {score}/100 is too high to schedule a release, so the build is blocked.",
+        )
+    if (
+        win_action in {"STAGED_DEPLOY", "NEGOTIATE_WINDOW"}
+        and hours >= STAGED_ROLLOUT_MIN_HOURS
+        and risk["severity"] != "critical"
+    ):
+        reason = f"There are {left} before the deadline. {window['reasoning']}"
+        if agent_action != "PASS":
+            reason += f" The agents' verdict ({agent_action}) stays attached as a recommendation."
+        return out(win_action, "window", reason)
+
+    reason = "The agents' verdict stands."
+    if win_action in {"STAGED_DEPLOY", "NEGOTIATE_WINDOW"}:
+        if risk["severity"] == "critical":
+            reason += " A staged rollout is not offered for a critical finding."
+        else:
+            reason += (
+                f" With {left} to the deadline there is not enough buffer "
+                f"({STAGED_ROLLOUT_MIN_HOURS} hours) for a staged rollout."
+            )
+    return out(agent_action, "agents", reason)
 
 
 def _pick_final_action(agent_action: str, window: dict, risk: dict) -> str:
-    """Reconcile the arbiter's verdict with the deployment window.
-
-    Rules, in order:
-    1. Secrets exposed or any agent says BLOCK → BLOCK.
-    2. Tight deadline → window's action is final (time pressure kings).
-    3. Comfortable deadline with enough buffer (>=14h) and a rollout plan
-       from the window (STAGED_DEPLOY / NEGOTIATE_WINDOW) → use the window.
-    4. Otherwise, the agents' verdict.
-    """
-    if risk["exposed_secrets"]:
-        return "BLOCK_BUILD"
-    if window["mode"] == "tight":
-        # tight deadlines: the window's time-critical call kings
-        return window["action"]
-    if agent_action == "BLOCK_BUILD" or window["action"] == "BLOCK_BUILD":
-        return "BLOCK_BUILD"
-    if (
-        window["action"] in {"STAGED_DEPLOY", "NEGOTIATE_WINDOW"}
-        and window.get("hours_available", 0) >= 14
-    ):
-        return window["action"]
-    return agent_action
+    """The final action alone (see `final_decision`)."""
+    return final_decision(agent_action, window, risk)["action"]
 
 
 @app.get("/api/health")
@@ -116,7 +225,10 @@ def health() -> dict:
         "status": "ok",
         "llm_enabled": config.LLM_ENABLED,
         "llm_provider": f"anthropic/{config.LLM_MODEL}" if config.LLM_ENABLED else "simulation",
+        "llm_reads_code": config.LLM_ENABLED and config.LLM_SEND_CODE,
+        "scenario_llm": config.SCENARIO_LLM,
         "github_enabled": config.GITHUB_ENABLED,
+        "rl_exploring": config.RL_EXPLORE,
         "time": datetime.utcnow().isoformat() + "Z",
     }
 
@@ -133,13 +245,42 @@ def get_debt() -> dict:
 
 @app.post("/api/debt/reset")
 def reset_debt(body: dict = Body(default={})) -> dict:
-    to = 28
+    to = DEBT_START
     try:
-        to = int(body.get("to", 28))
+        to = int(body.get("to", DEBT_START))
     except (TypeError, ValueError):
         pass
     to = max(0, min(100, to))
     return debt_tracker.reset(config.DEBT_PATH, to=to)
+
+
+@app.post("/api/demo/reset")
+def reset_demo() -> dict:
+    """Put every piece of runtime state back to its first-run value: empty
+    decision history, risk debt at its starting score, the demo author
+    history, and an RL agent that has learned nothing yet."""
+    _save_history([])
+    blame_intel.seed(config.BLAME_PATH)
+    debt = debt_tracker.reset(config.DEBT_PATH, to=DEBT_START)
+    rl_agent.forget()
+    return {
+        "ok": True,
+        "debt": debt,
+        "authors": blame_intel.all_authors(config.BLAME_PATH),
+        "rl": rl_agent.snapshot(limit=0),
+    }
+
+
+@app.get("/api/rl/table")
+def rl_table(limit: int = 60) -> dict:
+    """What the RL agent has learned so far, row by row."""
+    return rl_agent.snapshot(limit=max(0, min(500, limit)))
+
+
+@app.post("/api/rl/reset")
+def rl_reset() -> dict:
+    rl_agent.forget()
+    return rl_agent.snapshot(limit=0)
 
 
 @app.get("/api/blame")
@@ -191,13 +332,14 @@ async def _decide(
 
     # 3. arbiter
     debate = arbiter.arbitrate(rl, llm, risk, blast, branch, author)
-    agent_action = debate["final_action"]
+    agent_action = debate["agent_action"]
 
     # 4. deployment window
     window = deploy_window.evaluate(risk, push_time, deadline, blast)
 
-    # 5. final action — time pressure + agent consensus + window's rollout plan
-    final_action = _pick_final_action(agent_action, window, risk)
+    # 5. final action — the agents' verdict reconciled with the deadline
+    final = final_decision(agent_action, window, risk)
+    final_action = final["action"]
     debate["final_action"] = final_action
 
     # 6. rollback plan
@@ -220,9 +362,7 @@ async def _decide(
         "scenario_id": scenario_id,
         "summary": risk["summary"],
     }
-    history = _load_history()
-    history.append(entry)
-    _save_history(history)
+    _append_history(entry)
 
     took = int((time.perf_counter() - t0) * 1000)
 
@@ -235,7 +375,10 @@ async def _decide(
         "rl": rl,
         "llm": llm,
         "debate": debate,
+        "agent_action": agent_action,
         "final_action": final_action,
+        "final_source": final["source"],
+        "final_reason": final["reason"],
         "window": window,
         "rollback": rb,
         "debt": debt,
@@ -378,8 +521,11 @@ async def github_analyze_commit(
         commit.get("short_sha"), branch, len(commit["files"]), author,
     )
 
-    files_out: list[dict] = []
-    for f in commit["files"]:
+    # Each file runs the whole pipeline, and the LLM call dominates the time,
+    # so the files are analysed side by side (bounded, to respect rate limits).
+    gate = asyncio.Semaphore(config.ANALYZE_CONCURRENCY)
+
+    async def _analyze_file(f: dict) -> dict:
         payload = {
             "path": f["path"],
             "status": f["status"],
@@ -388,27 +534,30 @@ async def github_analyze_commit(
             "analysis": None,
             "skipped_reason": f.get("skipped_reason"),
         }
-        if f.get("content") is not None and f.get("skipped_reason") is None:
-            req = AnalyzeRequest(
-                code=f["content"],
-                author=author,
-                branch=branch,
-                repo=repo_slug,
-                scenario_id=None,
-                language="auto",
-            )
-            res = await analyze(req)
-            payload["analysis"] = res
-            log.info(
-                "github.analyze-commit file=%s risk=%s action=%s",
-                f["path"], res["risk"]["risk_score"], res["final_action"],
-            )
-        else:
+        if f.get("content") is None or f.get("skipped_reason") is not None:
             log.info(
                 "github.analyze-commit file=%s SKIPPED reason=%s",
                 f["path"], f.get("skipped_reason"),
             )
-        files_out.append(payload)
+            return payload
+        req = AnalyzeRequest(
+            code=f["content"],
+            author=author,
+            branch=branch,
+            repo=repo_slug,
+            scenario_id=None,
+            language="auto",
+        )
+        async with gate:
+            res = await analyze(req)
+        payload["analysis"] = res
+        log.info(
+            "github.analyze-commit file=%s risk=%s action=%s",
+            f["path"], res["risk"]["risk_score"], res["final_action"],
+        )
+        return payload
+
+    files_out: list[dict] = list(await asyncio.gather(*[_analyze_file(f) for f in commit["files"]]))
 
     return {
         "repo": repo_slug,
@@ -665,44 +814,21 @@ async def github_ai_exploitation(
     model_label = f"anthropic/{config.LLM_MODEL}"
 
     try:
-        import asyncio as _asyncio
-
-        from anthropic import AsyncAnthropic
-
-        async def _call() -> tuple[dict, str]:
-            async with AsyncAnthropic(timeout=config.LLM_TIMEOUT_SEC) as client:
-                resp = await client.beta.messages.create(
-                    model=config.LLM_MODEL,
-                    max_tokens=config.LLM_MAX_TOKENS,
-                    betas=["server-side-fallback-2026-07-01"],
-                    fallbacks="default",
-                    output_config={
-                        "effort": config.LLM_EFFORT,
-                        "format": {"type": "json_schema", "schema": _AI_EXPLOIT_SCHEMA},
-                    },
-                    system=_AI_EXPLOIT_SYSTEM_PROMPT,
-                    messages=[{"role": "user", "content": user_prompt}],
-                )
-            if resp.stop_reason in {"refusal", "max_tokens"}:
-                category = getattr(resp.stop_details, "category", None)
-                raise RuntimeError(
-                    f"Claude stopped with {resp.stop_reason}"
-                    + (f" ({category})" if category else "")
-                )
-            text = next((b.text for b in resp.content if b.type == "text"), "{}")
-            return json.loads(text), resp.model
-
-        result, served_by = await _asyncio.wait_for(_call(), timeout=config.LLM_TIMEOUT_SEC)
-        model_label = f"anthropic/{served_by}"
+        answer = await asyncio.wait_for(
+            llm_agent.ask_json(_AI_EXPLOIT_SYSTEM_PROMPT, user_prompt, _AI_EXPLOIT_SCHEMA),
+            timeout=config.LLM_TIMEOUT_SEC,
+        )
+        result = answer["data"]
+        model_label = f"anthropic/{answer['served_by']}"
     except Exception as e:  # noqa: BLE001
-        log.warning("ai-exploitation claude failed: %s", e)
+        log.warning("ai-exploitation claude failed: %s: %s", type(e).__name__, e)
         raise HTTPException(
             status_code=502,
             detail={
                 "error": "llm_call_failed",
                 "detail": (
-                    f"The LLM provider rejected the request or timed out: {e}. "
-                    "Retry, or shorten your prompt."
+                    f"The AI analysis could not run: {llm_agent.explain_failure(e)}. "
+                    "Check the backend log, then retry."
                 ),
             },
         )

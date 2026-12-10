@@ -20,10 +20,9 @@ import { classifyFinding } from "./classify";
 
 type FindingBucket = "security" | "reliability" | "maintainability";
 
-/** Overview's three-bucket view. Secrets fold into Security (they're a
- *  security concern); SCA folds into Reliability (outdated deps are an
- *  availability / upgrade-debt concern). Anything unrecognised is
- *  maintainability. */
+/** Overview's three-bucket view. Secrets and infrastructure findings fold
+ *  into Security. Reliability counts vulnerable dependencies. Maintainability
+ *  counts the code-quality antipatterns found in the folder's files. */
 function overviewBucket(f: Parameters<typeof classifyFinding>[0]): FindingBucket {
   const b = classifyFinding(f);
   if (b === "security" || b === "secret" || b === "iac") return "security";
@@ -42,6 +41,12 @@ type FolderRow = {
   hotspots: number;
   findingsTotal: number;
   worstSeverity: VizNode["severity"];
+  /** Highest cyclomatic complexity of any function; null when not measured. */
+  complexityMax: number | null;
+  /** Share of code lines that are duplicated, 0-100; null when not measured. */
+  duplicationPct: number | null;
+  sloc: number;
+  duplicatedLines: number;
 };
 
 const SEVERITY_RANK: Record<VizNode["severity"], number> = {
@@ -52,7 +57,12 @@ const SEVERITY_RANK: Record<VizNode["severity"], number> = {
   safe: 1,
 };
 
-function buildRow(path: string, nodes: VizNode[], isFolder: boolean): FolderRow {
+function buildRow(
+  path: string,
+  nodes: VizNode[],
+  isFolder: boolean,
+  viz: RepoVisualization
+): FolderRow {
   let security = 0;
   let reliability = 0;
   let maintainability = 0;
@@ -60,11 +70,26 @@ function buildRow(path: string, nodes: VizNode[], isFolder: boolean): FolderRow 
   let loc = 0;
   let hotspots = 0;
   let worst: VizNode["severity"] = "safe";
+  let sloc = 0;
+  let duplicatedLines = 0;
+  let complexityMax: number | null = null;
+  const quality = viz.quality ?? null;
   for (const n of nodes) {
     loc += n.loc;
+    const q = quality?.files[n.path];
+    if (q) {
+      maintainability += q.antipatterns;
+      findingsTotal += q.antipatterns;
+      sloc += q.sloc;
+      duplicatedLines += (q.sloc * q.duplication_pct) / 100;
+      complexityMax = Math.max(complexityMax ?? 0, q.complexity_max);
+    }
     for (const f of n.findings) {
-      findingsTotal += 1;
       const bucket = overviewBucket(f);
+      // With a dependency report, vulnerable packages are counted from it
+      // (below), not from the scanner's text matches.
+      if (bucket === "reliability" && viz.sca) continue;
+      findingsTotal += 1;
       if (bucket === "security") security += 1;
       else if (bucket === "reliability") reliability += 1;
       else maintainability += 1;
@@ -80,6 +105,12 @@ function buildRow(path: string, nodes: VizNode[], isFolder: boolean): FolderRow 
     if (n.severity === "critical" || n.severity === "high") hotspots += 1;
     if ((SEVERITY_RANK[n.severity] ?? 0) > (SEVERITY_RANK[worst] ?? 0)) worst = n.severity;
   }
+  // Vulnerable dependencies belong to the folder that holds their manifest.
+  const inRow = (source: string) =>
+    isFolder ? source.split("/").filter(Boolean)[0] === path : source === path;
+  const vulnerable = (viz.sca?.vulnerabilities ?? []).filter((v) => inRow(v.source)).length;
+  reliability += vulnerable;
+  findingsTotal += vulnerable;
   return {
     path,
     files: nodes.length,
@@ -91,6 +122,10 @@ function buildRow(path: string, nodes: VizNode[], isFolder: boolean): FolderRow 
     hotspots,
     findingsTotal,
     worstSeverity: worst,
+    complexityMax,
+    duplicationPct: quality && sloc > 0 ? (duplicatedLines / sloc) * 100 : null,
+    sloc,
+    duplicatedLines,
   };
 }
 
@@ -107,10 +142,10 @@ function buildFolderRows(viz: RepoVisualization): FolderRow[] {
   }
   const rows: FolderRow[] = [];
   for (const [dir, nodes] of Object.entries(grouped)) {
-    rows.push(buildRow(dir, nodes, true));
+    rows.push(buildRow(dir, nodes, true, viz));
   }
   for (const n of topLevelFiles) {
-    rows.push(buildRow(n.path, [n], false));
+    rows.push(buildRow(n.path, [n], false, viz));
   }
   // Folders first (by severity then LOC), files second (same sort).
   rows.sort((a, b) => {
@@ -131,9 +166,20 @@ function aggregateTotals(rows: FolderRow[]) {
       maintainability: acc.maintainability + r.maintainability,
       hotspots: acc.hotspots + r.hotspots,
       findingsTotal: acc.findingsTotal + r.findingsTotal,
+      sloc: acc.sloc + r.sloc,
+      duplicatedLines: acc.duplicatedLines + r.duplicatedLines,
+      complexityMax:
+        r.complexityMax === null ? acc.complexityMax : Math.max(acc.complexityMax ?? 0, r.complexityMax),
     }),
-    { files: 0, loc: 0, security: 0, reliability: 0, maintainability: 0, hotspots: 0, findingsTotal: 0 }
+    {
+      files: 0, loc: 0, security: 0, reliability: 0, maintainability: 0, hotspots: 0, findingsTotal: 0,
+      sloc: 0, duplicatedLines: 0, complexityMax: null as number | null,
+    }
   );
+}
+
+function pct(duplicated: number, sloc: number): string {
+  return sloc > 0 ? `${((duplicated / sloc) * 100).toFixed(1)}%` : "–";
 }
 
 export function OverviewTab() {
@@ -267,7 +313,7 @@ export function OverviewTab() {
         <CardHeader
           icon={<Folder className="w-4 h-4" strokeWidth={1.75} />}
           title="Repo breakdown"
-          subtitle="Per top-level folder and root file · metrics aggregated from the scan"
+          subtitle="Per top-level folder and root file. Security: scanner findings. Reliability: vulnerable dependencies. Maintainability: code-quality antipatterns."
           right={
             viz && (
               <Chip tone="neutral" outline>
@@ -287,8 +333,9 @@ export function OverviewTab() {
             <>
               <FolderTable rows={folderRows} totals={totals} repoName={repo.name} />
               <div className="mt-3 text-[11px] text-ink-4 leading-[1.55]">
-                Coverage and duplication require test execution + duplicate detection — not part of
-                this static scan.
+                Hotspots are files whose worst finding is high or critical. Complexity is the highest
+                cyclomatic complexity of any function in the folder. Test coverage is not shown: it
+                needs the project's tests to be run, which a static scan does not do.
               </div>
             </>
           )}
@@ -361,8 +408,8 @@ function FolderTable({
             <th className="text-right py-2 px-3 font-medium">Reliability</th>
             <th className="text-right py-2 px-3 font-medium">Maintainability</th>
             <th className="text-right py-2 px-3 font-medium">Hotspots</th>
-            <th className="text-right py-2 px-3 font-medium">Coverage</th>
-            <th className="text-right py-2 pl-3 font-medium">Duplications</th>
+            <th className="text-right py-2 px-3 font-medium">Complexity</th>
+            <th className="text-right py-2 pl-3 font-medium">Duplication</th>
           </tr>
         </thead>
         <tbody>
@@ -391,8 +438,12 @@ function FolderTable({
             <td className={`py-2.5 px-3 text-right tabular font-mono ${totals.hotspots > 0 ? "text-[color:var(--dds-warning-ink)]" : ""}`}>
               {totals.hotspots}
             </td>
-            <td className="py-2.5 px-3 text-right text-ink-4">—</td>
-            <td className="py-2.5 pl-3 text-right text-ink-4">—</td>
+            <td className="py-2.5 px-3 text-right tabular font-mono">
+              {totals.complexityMax ?? "–"}
+            </td>
+            <td className="py-2.5 pl-3 text-right tabular font-mono">
+              {pct(totals.duplicatedLines, totals.sloc)}
+            </td>
           </tr>
           {rows.map((r) => (
             <tr
@@ -425,8 +476,20 @@ function FolderTable({
               <td className={`py-2.5 px-3 text-right tabular font-mono ${r.hotspots > 0 ? "text-[color:var(--dds-warning-ink)]" : ""}`}>
                 {r.hotspots}
               </td>
-              <td className="py-2.5 px-3 text-right text-ink-4">—</td>
-              <td className="py-2.5 pl-3 text-right text-ink-4">—</td>
+              <td
+                className={`py-2.5 px-3 text-right tabular font-mono ${
+                  (r.complexityMax ?? 0) >= 21
+                    ? "text-[color:var(--dds-danger-ink)]"
+                    : (r.complexityMax ?? 0) >= 11
+                      ? "text-[color:var(--dds-warning-ink)]"
+                      : ""
+                }`}
+              >
+                {r.complexityMax ?? "–"}
+              </td>
+              <td className="py-2.5 pl-3 text-right tabular font-mono">
+                {r.duplicationPct === null ? "–" : `${r.duplicationPct.toFixed(1)}%`}
+              </td>
             </tr>
           ))}
         </tbody>

@@ -3,7 +3,7 @@ import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
 import { Scale, CheckCircle } from "lucide-react";
 import type { DebateResult } from "@/lib/types";
-import { cx } from "@/lib/format";
+import { actionCopy, cx } from "@/lib/format";
 import { fadeUp, stagger } from "@/lib/motion";
 
 const TONE: Record<string, string> = {
@@ -18,17 +18,23 @@ const TEXT: Record<string, string> = {
   ARBITER: "text-amber-700",
 };
 
+const RULE_TEXT: Record<string, string> = {
+  consensus: "Both agents chose the same action. Nothing to settle.",
+  "cautious-wins": "The agents disagreed on a high-stakes push, so the more cautious verdict wins.",
+  "context-wins": "The agents disagreed on an ordinary push, so the LLM's reading of the code decides.",
+};
+
 export function DebatePanel({ debate }: { debate: DebateResult }) {
+  const verdict = debate.agent_action ?? debate.final_action;
+  const subtitle =
+    (debate.rule && RULE_TEXT[debate.rule]) ??
+    (debate.conflict ? "RL and LLM disagreed. The arbiter decided on record." : RULE_TEXT.consensus);
   return (
     <Card>
       <CardHeader
         icon={<Scale className="w-4 h-4" strokeWidth={1.75} />}
         title={debate.conflict ? "Agent debate" : "Agent consensus"}
-        subtitle={
-          debate.conflict
-            ? "RL and LLM disagreed. Arbiter decided on record."
-            : "Both agents converged. No debate required."
-        }
+        subtitle={subtitle}
         right={
           <Chip tone={debate.conflict ? "warning" : "success"} dot>
             {debate.conflict ? "conflict" : "consensus"}
@@ -60,10 +66,17 @@ export function DebatePanel({ debate }: { debate: DebateResult }) {
             </motion.li>
           ))}
         </motion.ol>
-        <div className="mt-3 flex items-center gap-2 text-[12px] text-ink-3">
+        <div className="mt-3 flex items-center flex-wrap gap-x-2 gap-y-1 text-[12px] text-ink-3">
           <CheckCircle className="w-3.5 h-3.5 text-amber-700" strokeWidth={1.75} />
-          Winner: <span className="text-ink-1 font-medium">{debate.winner}</span> ·
-          <span className="font-mono">{debate.final_action}</span>
+          <span>
+            Agents' verdict:{" "}
+            <span className="text-ink-1 font-medium">{actionCopy[verdict]?.label ?? verdict}</span>
+          </span>
+          <span className="font-mono text-ink-4">{verdict}</span>
+          <span className="text-ink-4">·</span>
+          <span>
+            {debate.winner === "CONSENSUS" ? "both agents" : `${debate.winner} agent's call`}
+          </span>
         </div>
       </CardBody>
     </Card>

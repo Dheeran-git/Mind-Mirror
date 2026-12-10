@@ -1,24 +1,25 @@
 import { History } from "lucide-react";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
-import type { BlameIntel } from "@/lib/types";
+import type { BlameAuthor, BlameIntel } from "@/lib/types";
 
 export function BlameIntelCard({
   blame,
-  roster,
+  roster = [],
 }: {
   blame: BlameIntel;
-  roster: Array<{ author: string; pattern: string; occurrences: number; weight: number }>;
+  /** Other authors' recent history; omit to show this author only. */
+  roster?: BlameAuthor[];
 }) {
   return (
     <Card>
       <CardHeader
         icon={<History className="w-4 h-4" strokeWidth={1.75} />}
-        title="Historical blame"
-        subtitle="Pattern memory across 30 days of pushes."
+        title="Author history"
+        subtitle="Has this author pushed this kind of problem in the last 30 days? Repeats raise the risk score."
         right={
           <Chip tone={blame.occurrences > 0 ? "warning" : "neutral"} outline>
-            {blame.occurrences} hits · weight +{blame.weight}
+            {blame.occurrences} repeat{blame.occurrences === 1 ? "" : "s"} · +{blame.weight} to score
           </Chip>
         }
       />
@@ -42,7 +43,12 @@ export function BlameIntelCard({
           </div>
         )}
 
-        <div className="text-[11px] uppercase tracking-wider text-ink-3 font-medium mb-2">Team roster</div>
+        {blame.history.length === 0 && roster.length === 0 && (
+          <div className="text-[13px] text-ink-3">No earlier pushes on record for this author.</div>
+        )}
+        {roster.length > 0 && (
+          <div className="text-[11px] uppercase tracking-wider text-ink-3 font-medium mb-2">Team roster</div>
+        )}
         <ul className="flex flex-col gap-1.5 list-none p-0 m-0">
           {roster.slice(0, 6).map((r) => (
             <li

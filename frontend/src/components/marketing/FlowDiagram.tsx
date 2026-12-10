@@ -6,8 +6,8 @@ const STAGES = [
   { name: "Code push", sub: "GitHub · GitLab · webhook", tone: "neutral" as const },
   { name: "Risk analysis", sub: "regex · AST · dependency scan", tone: "amber" as const },
   { name: "Flow graph", sub: "5 toggleable layers", tone: "amber" as const },
-  { name: "RL agent", sub: "rule matrix · 3 ms", tone: "amber" as const },
-  { name: "LLM agent", sub: "contextual · 1.2 s", tone: "amber" as const },
+  { name: "RL agent", sub: "Q-learning · about 1 ms", tone: "amber" as const },
+  { name: "LLM agent", sub: "Claude · reads the code", tone: "amber" as const },
   { name: "Arbiter debate", sub: "resolve on record", tone: "info" as const },
   { name: "Deployment window", sub: "tight vs comfortable", tone: "info" as const },
   { name: "Decision", sub: "BLOCK · ALERT · AUTO_FIX · PASS", tone: "danger" as const },
@@ -26,7 +26,7 @@ export function FlowDiagram() {
       <div className="max-w-marketing mx-auto px-8">
         <SectionHead
           eyebrow="How it works"
-          title="Eight stages. One second. Zero humans in the loop."
+          title="Eight stages. Seconds, not hours. Zero humans in the loop."
           lead="Every push passes through the same pipeline, and every decision carries its reasoning with it."
         />
 

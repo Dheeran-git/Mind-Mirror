@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from . import risk_engine
+from . import risk_engine, sca
 from .github import _auth_headers, _safe_json, GithubError
 
 log = logging.getLogger("mindmirror.visualize")
@@ -432,6 +432,7 @@ def _parse_requirements_txt(text: str, source: str) -> list[dict]:
             {
                 "name": m.group(1),
                 "version": m.group(3) or "*",
+                "op": m.group(2) or "",
                 "ecosystem": "pypi",
                 "source": source,
             }
@@ -577,6 +578,7 @@ def _parse_pyproject_toml(text: str, source: str) -> list[dict]:
                         {
                             "name": pm.group(1),
                             "version": pm.group(3) or "*",
+                            "op": pm.group(2) or "",
                             "ecosystem": "pypi",
                             "source": source,
                         }
@@ -911,6 +913,7 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
         for d, c in sorted(dir_set.items())
     ]
 
+    sbom = extract_sbom(contents)
     return {
         "repo": f"{owner}/{repo}",
         "branch": branch,
@@ -923,5 +926,8 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
         "dirs": dirs,
         "nodes": nodes,
         "edges": edges,
-        "sbom": extract_sbom(contents),
+        "sbom": sbom,
+        # Known vulnerabilities in the declared dependencies (OSV.dev, or the
+        # bundled snapshot when it can't be reached).
+        "sca": await sca.scan(sbom),
     }

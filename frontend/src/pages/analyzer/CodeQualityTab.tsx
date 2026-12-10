@@ -25,6 +25,14 @@ import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
 import type { RepoVisualization, VizNode } from "@/lib/github";
 import { TabBusy, TabEmptyState, TabHeader } from "./shared";
+import {
+  AntipatternsCard,
+  ComplexityCard,
+  DuplicatesCard,
+  HotspotsCard,
+  MethodCard,
+  gradeTone,
+} from "./QualityPanels";
 
 type LangRow = {
   lang: string;
@@ -136,6 +144,7 @@ export function CodeQualityTab() {
   const langMix = useMemo(() => (viz ? buildLangMix(viz) : []), [viz]);
   const largest = useMemo(() => (viz ? buildLargestFiles(viz) : []), [viz]);
   const coupling = useMemo(() => (viz ? buildCoupling(viz) : []), [viz]);
+  const quality = viz?.quality ?? null;
 
   const stats = useMemo(() => {
     if (!viz) {
@@ -154,7 +163,7 @@ export function CodeQualityTab() {
     return (
       <TabEmptyState
         title="Code quality needs a repo."
-        body="Pick a repository from the top bar. MindMirror surfaces the real shape of the codebase — LOC, language mix, largest files, and coupling hotspots — straight from the scan."
+        body="Pick a repository from the top bar. MindMirror measures cyclomatic complexity, documentation coverage, antipatterns and duplicate code, alongside size, language mix and coupling."
         icon={<Bug className="w-5 h-5" strokeWidth={1.75} />}
       />
     );
@@ -169,7 +178,7 @@ export function CodeQualityTab() {
       <TabHeader
         kicker="Code quality"
         title={`Code quality · ${repo.full_name}`}
-        subtitle="Real shape of the codebase — no fabricated antipattern / duplication numbers."
+        subtitle="Complexity, documentation, antipatterns and duplication, measured from the scanned files, alongside size, language mix and coupling."
         right={
           <a
             href={repo.html_url}
@@ -265,6 +274,53 @@ export function CodeQualityTab() {
             />
           </div>
 
+          {quality && (
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+              <Card className="p-4">
+                <div className="text-[12px] uppercase tracking-wider text-ink-3 font-medium">
+                  Maintainability
+                </div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="text-[22px] font-display font-semibold tracking-tighter tabular text-ink-1">
+                    {quality.summary.maintainability.score}
+                  </span>
+                  <span className="text-[12px] text-ink-4">/ 100</span>
+                  <Chip tone={gradeTone(quality.summary.maintainability.grade)} className="ml-auto">
+                    grade {quality.summary.maintainability.grade}
+                  </Chip>
+                </div>
+              </Card>
+              <StatCard
+                label="Avg complexity"
+                value={quality.summary.complexity.avg.toFixed(1)}
+                tone={quality.summary.complexity.avg >= 10 ? "warning" : "neutral"}
+              />
+              <StatCard
+                label="Documented"
+                value={
+                  quality.summary.docstrings.pct === null
+                    ? "n/a"
+                    : `${Math.round(quality.summary.docstrings.pct)}%`
+                }
+                tone={
+                  quality.summary.docstrings.pct !== null && quality.summary.docstrings.pct < 30
+                    ? "warning"
+                    : "neutral"
+                }
+              />
+              <StatCard
+                label="Duplicated"
+                value={`${quality.summary.duplication.pct.toFixed(1)}%`}
+                tone={quality.summary.duplication.pct >= 10 ? "warning" : "neutral"}
+              />
+              <StatCard
+                label="Antipatterns"
+                value={quality.summary.antipatterns.total.toLocaleString()}
+                tone={(quality.summary.antipatterns.by_severity.high ?? 0) > 0 ? "danger" : "neutral"}
+              />
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card>
               <CardHeader
@@ -306,44 +362,56 @@ export function CodeQualityTab() {
               </CardBody>
             </Card>
 
-            <Card>
-              <CardHeader
-                icon={<Bug className="w-4 h-4" strokeWidth={1.75} />}
-                title="Size-based complexity hints"
-                subtitle="File-size heuristics — cheap proxies, not true cyclomatic complexity"
-              />
-              <CardBody className="pt-1">
-                <div className="grid grid-cols-2 gap-4">
-                  <Signal
-                    label={`Large files (≥ ${COMPLEXITY_LARGE} LOC)`}
-                    value={stats.large}
-                    tone={stats.large > 0 ? "warning" : "neutral"}
-                    body="Refactor candidates — break long files into smaller modules."
-                  />
-                  <Signal
-                    label={`Huge files (≥ ${COMPLEXITY_HUGE} LOC)`}
-                    value={stats.huge}
-                    tone={stats.huge > 0 ? "danger" : "neutral"}
-                    body="Overdue for refactor — these concentrate risk and review effort."
-                  />
-                </div>
-                <div className="mt-4 flex items-start gap-2 text-[11px] text-ink-4 leading-[1.55]">
-                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
-                  <div>
-                    Genuine cyclomatic complexity requires parsing each function's control flow.
-                    MindMirror doesn't run a full-language AST analyser, so the numbers above are
-                    line-count heuristics — directionally useful, not exact.
+            {quality ? (
+              <ComplexityCard quality={quality} />
+            ) : (
+              <Card>
+                <CardHeader
+                  icon={<Bug className="w-4 h-4" strokeWidth={1.75} />}
+                  title="Size-based complexity hints"
+                  subtitle="File-size heuristics — cheap proxies, not true cyclomatic complexity"
+                />
+                <CardBody className="pt-1">
+                  <div className="grid grid-cols-2 gap-4">
+                    <Signal
+                      label={`Large files (≥ ${COMPLEXITY_LARGE} LOC)`}
+                      value={stats.large}
+                      tone={stats.large > 0 ? "warning" : "neutral"}
+                      body="Refactor candidates — break long files into smaller modules."
+                    />
+                    <Signal
+                      label={`Huge files (≥ ${COMPLEXITY_HUGE} LOC)`}
+                      value={stats.huge}
+                      tone={stats.huge > 0 ? "danger" : "neutral"}
+                      body="Overdue for refactor — these concentrate risk and review effort."
+                    />
                   </div>
-                </div>
-              </CardBody>
-            </Card>
+                  <div className="mt-4 flex items-start gap-2 text-[11px] text-ink-4 leading-[1.55]">
+                    <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
+                    <div>
+                      Genuine cyclomatic complexity requires parsing each function's control flow.
+                      MindMirror doesn't run a full-language AST analyser, so the numbers above are
+                      line-count heuristics — directionally useful, not exact.
+                    </div>
+                  </div>
+                </CardBody>
+              </Card>
+            )}
           </div>
+
+          {quality && (
+            <>
+              <HotspotsCard quality={quality} />
+              <AntipatternsCard quality={quality} />
+              <DuplicatesCard quality={quality} />
+            </>
+          )}
 
           <Card>
             <CardHeader
               icon={<FileCode2 className="w-4 h-4" strokeWidth={1.75} />}
               title={`Largest files (top ${largest.length})`}
-              subtitle="Sorted by line count · findings count from the scan"
+              subtitle="Sorted by line count, with each file's security findings and quality grade"
             />
             <CardBody className="pt-1 overflow-x-auto">
               <table className="w-full text-[13px]">
@@ -353,7 +421,9 @@ export function CodeQualityTab() {
                     <th className="text-left py-2 px-3 font-medium">Language</th>
                     <th className="text-right py-2 px-3 font-medium">Lines</th>
                     <th className="text-right py-2 px-3 font-medium">Findings</th>
-                    <th className="text-left py-2 pl-3 font-medium">Severity</th>
+                    <th className="text-left py-2 px-3 font-medium">Severity</th>
+                    <th className="text-right py-2 px-3 font-medium">Max complexity</th>
+                    <th className="text-left py-2 pl-3 font-medium">Grade</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -388,10 +458,22 @@ export function CodeQualityTab() {
                       <td className="py-2.5 px-3 text-right tabular font-mono">
                         {r.findings}
                       </td>
-                      <td className="py-2.5 pl-3">
+                      <td className="py-2.5 px-3">
                         <Chip tone={severityTone(r.severity)} dot>
                           {r.severity}
                         </Chip>
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular font-mono">
+                        {quality?.files[r.path] ? quality.files[r.path].complexity_max : "–"}
+                      </td>
+                      <td className="py-2.5 pl-3">
+                        {quality?.files[r.path] ? (
+                          <Chip tone={gradeTone(quality.files[r.path].grade)}>
+                            {quality.files[r.path].grade} · {quality.files[r.path].score}
+                          </Chip>
+                        ) : (
+                          <span className="text-ink-4 text-[12px]">not source code</span>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -453,45 +535,17 @@ export function CodeQualityTab() {
             </CardBody>
           </Card>
 
-          <Card>
-            <CardHeader
-              icon={<Info className="w-4 h-4" strokeWidth={1.75} />}
-              title="What's not computed in this scan"
-              subtitle="Honest limits of the current scanner"
-            />
-            <CardBody className="pt-1">
-              <ul className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px] text-ink-3 leading-[1.55]">
-                <li className="flex items-start gap-2">
-                  <span className="text-ink-4 font-mono shrink-0">antipatterns</span>
-                  <span>
-                    Requires a per-language linter (pylint, eslint, staticcheck…). Not yet
-                    integrated — showing only the risk-engine's security findings.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-ink-4 font-mono shrink-0">docstrings</span>
-                  <span>
-                    Docstring coverage would require AST traversal of every function/class
-                    definition. Not computed.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-ink-4 font-mono shrink-0">cyclomatic</span>
-                  <span>
-                    True cyclomatic complexity per function needs a full AST — today we surface
-                    only file-size heuristics as a proxy.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-ink-4 font-mono shrink-0">duplicates</span>
-                  <span>
-                    Code-clone detection (e.g. jscpd) is not part of this scan. No duplication
-                    numbers are fabricated.
-                  </span>
-                </li>
-              </ul>
-            </CardBody>
-          </Card>
+          {quality ? (
+            <MethodCard quality={quality} />
+          ) : (
+            <Card>
+              <CardHeader
+                icon={<Info className="w-4 h-4" strokeWidth={1.75} />}
+                title="Quality metrics unavailable for this scan"
+                subtitle="The backend did not return complexity, documentation, antipattern or duplication numbers. Re-select the repository to scan it again."
+              />
+            </Card>
+          )}
         </>
       )}
     </motion.div>

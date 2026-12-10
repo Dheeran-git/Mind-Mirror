@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Github, Sparkles } from "lucide-react";
+import { Github, Sparkles, TerminalSquare } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/Button";
 
@@ -23,8 +23,8 @@ export function TabEmptyState({
         {title}
       </div>
       <div className="text-[13px] text-ink-3 mt-1 max-w-[480px] mx-auto">{body}</div>
-      {!user && githubEnabled && (
-        <div className="mt-4 flex justify-center">
+      <div className="mt-4 flex justify-center gap-2 flex-wrap">
+        {!user && githubEnabled && (
           <Button
             size="sm"
             onClick={signIn}
@@ -33,10 +33,25 @@ export function TabEmptyState({
             <Github className="w-4 h-4" strokeWidth={1.75} />
             Sign in with GitHub
           </Button>
+        )}
+        <Button size="sm" variant="secondary" onClick={openPlayground}>
+          <TerminalSquare className="w-4 h-4" strokeWidth={1.75} />
+          Try the Playground instead
+        </Button>
+      </div>
+      {!user && !githubEnabled && (
+        <div className="text-[12px] text-ink-4 mt-3 max-w-[480px] mx-auto">
+          GitHub sign-in is not configured on this backend (GITHUB_CLIENT_ID is not set).
         </div>
       )}
     </div>
   );
+}
+
+function openPlayground() {
+  history.replaceState(null, "", "#playground");
+  window.dispatchEvent(new Event("hashchange"));
+  window.scrollTo({ top: 0 });
 }
 
 export function TabBusy({ label }: { label: string }) {

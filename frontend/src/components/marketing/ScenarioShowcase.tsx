@@ -90,7 +90,7 @@ export function ScenarioShowcase() {
         <SectionHead
           eyebrow="Demos"
           title="Five real pushes. Five different right answers."
-          lead="Each scenario runs through the live pipeline. Click one to see the decision, the debate, the blast radius — right here."
+          lead="Each scenario runs through the live pipeline. Pick one and run it to see the decision, the agents' debate, the blast radius, the deployment window and the rollback plan, right here."
         />
 
         <div className="mt-14 grid md:grid-cols-[220px_1fr] gap-6">
@@ -150,7 +150,7 @@ export function ScenarioShowcase() {
                     <ArrowRight className="w-4 h-4" strokeWidth={1.75} />
                   </Button>
                   <span className="text-[12px] text-ink-4 font-mono">
-                    results stream in below · under a second
+                    the full result appears below
                   </span>
                 </div>
               </>

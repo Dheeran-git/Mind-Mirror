@@ -555,6 +555,23 @@ def _looks_like_placeholder(line: str) -> bool:
     return bool(_PLACEHOLDER_MARKERS.search(line))
 
 
+_DEP_MENTION = re.compile(
+    r"(lodash|requests|urllib3|axios|express)\s*[=<>~^]*\s*['\"]?v?(\d+(?:\.\d+)*)", re.I
+)
+_DEP_ECOSYSTEM = {"requests": "pypi", "urllib3": "pypi"}
+
+
+def _dependency_is_vulnerable(line: str) -> bool:
+    """True unless the advisory snapshot knows the named version to be clean."""
+    m = _DEP_MENTION.search(line)
+    if not m:
+        return True
+    from . import sca  # imported here: the scanner itself needs no network stack
+
+    name, version = m.group(1).lower(), m.group(2)
+    return bool(sca.match_offline(_DEP_ECOSYSTEM.get(name, "npm"), name, version))
+
+
 @dataclass
 class RiskResult:
     risk_score: int
@@ -629,6 +646,11 @@ def scan(code: str) -> RiskResult:
             # are self-evidencing — the prefix itself means a real key, so
             # we never drop those.
             if rid == "SECRET_GENERIC" and _looks_like_placeholder(evidence):
+                continue
+            # The dependency rule matches any pinned version of a few
+            # packages; keep the finding only when that version really has
+            # a known advisory.
+            if rid == "OUTDATED_DEP" and not _dependency_is_vulnerable(evidence):
                 continue
 
             findings.append(

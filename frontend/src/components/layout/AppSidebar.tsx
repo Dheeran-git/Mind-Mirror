@@ -4,6 +4,7 @@ import { Logo } from "@/components/brand/Logo";
 import { cx } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import { UserMenu } from "@/components/auth/UserMenu";
+import { defaultTab } from "@/lib/tabs";
 import { Button } from "@/components/ui/Button";
 import {
   Bug,
@@ -15,6 +16,7 @@ import {
   Scale,
   Shield,
   ShieldAlert,
+  TerminalSquare,
   Wand2,
   type LucideIcon,
 } from "lucide-react";
@@ -25,6 +27,10 @@ type NavItem = {
   hash: string;
   hint?: string;
 };
+
+const TRY_NAV: NavItem[] = [
+  { icon: TerminalSquare, label: "Playground", hash: "#playground", hint: "Paste code and run the whole pipeline. No sign-in needed" },
+];
 
 const DASHBOARD_NAV: NavItem[] = [
   { icon: LayoutDashboard, label: "Overview", hash: "#overview", hint: "Repo stats and blast radius" },
@@ -43,10 +49,10 @@ const REPORTS_NAV: NavItem[] = [
 
 function useCurrentHash() {
   const [hash, setHash] = useState<string>(() =>
-    typeof window !== "undefined" ? window.location.hash || "#overview" : "#overview"
+    typeof window !== "undefined" ? window.location.hash || defaultTab() : "#overview"
   );
   useEffect(() => {
-    const sync = () => setHash(window.location.hash || "#overview");
+    const sync = () => setHash(window.location.hash || defaultTab());
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
@@ -71,7 +77,12 @@ export function AppSidebar() {
         <Logo />
       </Link>
 
-      <Section label="Dashboard" />
+      <Section label="Try it" />
+      {TRY_NAV.map((it) => (
+        <SidebarItem key={it.hash} item={it} active={current === it.hash} onClick={goToTab} />
+      ))}
+
+      <Section label="Your repository" />
       {DASHBOARD_NAV.map((it) => (
         <SidebarItem key={it.hash} item={it} active={current === it.hash} onClick={goToTab} />
       ))}
@@ -87,7 +98,7 @@ export function AppSidebar() {
         ) : (
           <div className="flex flex-col gap-2 p-2.5 border border-border rounded-xl">
             <div className="text-[12px] text-ink-3 leading-[1.5]">
-              Sign in to analyze your own repos.
+              Sign in to analyze your own repos. The Playground works without it.
             </div>
             <Button
               size="sm"

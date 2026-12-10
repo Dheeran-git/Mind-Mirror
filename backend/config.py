@@ -20,8 +20,13 @@ _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
 
-def _flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in _TRUE
+def _flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    return default
 
 
 # LLM provider — Claude via the Anthropic API. The Anthropic SDK finds the
@@ -36,10 +41,22 @@ if LLM_EFFORT not in {"low", "medium", "high", "xhigh", "max"}:
     LLM_EFFORT = "low"
 # Thinking counts toward this limit too, so leave room above the short reply.
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "16000"))
-LLM_TIMEOUT_SEC = float(os.getenv("LLM_TIMEOUT_SEC", "20"))
-# Send the source code to the LLM along with the scan results. Off by
-# default: the agent then reasons over the scanner's findings only.
-LLM_SEND_CODE = _flag("LLM_SEND_CODE")
+LLM_TIMEOUT_SEC = float(os.getenv("LLM_TIMEOUT_SEC", "30"))
+# Send the source code to the LLM along with the scan results. On by default:
+# reading the code is what lets the LLM agent catch something the scanner
+# missed, or dismiss something it over-rated. Set LLM_SEND_CODE=false to send
+# the scanner's findings only (the code then never leaves this machine).
+LLM_SEND_CODE = _flag("LLM_SEND_CODE", default=True)
+# Longest source excerpt sent with one request, in characters.
+LLM_CODE_MAX_CHARS = int(os.getenv("LLM_CODE_MAX_CHARS", "12000"))
+# How the five seeded demo scenarios get their LLM answer: "live" asks Claude
+# (when enabled), "simulate" always uses the built-in simulator so the
+# walkthrough is identical on every run. Scenario 3 is scripted either way.
+SCENARIO_LLM = os.getenv("SCENARIO_LLM", "live").strip().lower()
+if SCENARIO_LLM not in {"live", "simulate"}:
+    SCENARIO_LLM = "live"
+# Files of one commit analysed at the same time (each may call the LLM).
+ANALYZE_CONCURRENCY = max(1, int(os.getenv("ANALYZE_CONCURRENCY", "4")))
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv(
         "ALLOWED_ORIGINS",
@@ -75,6 +92,13 @@ else:
 # its best-known action. When on, it also learns about actions it did not take,
 # so over time its reward function, not the decision matrix, shapes the policy.
 RL_EXPLORE = _flag("RL_EXPLORE")
+
+# Dependency scanning: look packages up in the live OSV.dev database, falling
+# back to the bundled advisory snapshot when it cannot be reached.
+# SCA_ONLINE=false uses the snapshot only (nothing leaves this machine).
+SCA_ONLINE = _flag("SCA_ONLINE", default=True)
+OSV_API_URL = os.getenv("OSV_API_URL", "https://api.osv.dev").strip().rstrip("/")
+SCA_TIMEOUT_SEC = float(os.getenv("SCA_TIMEOUT_SEC", "12"))
 
 GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "").strip()
 GITHUB_ENABLED = bool(GITHUB_CLIENT_ID)

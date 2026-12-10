@@ -35,9 +35,12 @@ if (!existsSync(venvPython)) {
 
 console.log("[mindmirror] Installing backend dependencies …");
 run(venvPython, ["-m", "pip", "install", "--upgrade", "pip", "--quiet"]);
-run(venvPython, ["-m", "pip", "install", "-r", "backend/requirements.txt", "--quiet"]);
+// requirements-dev.txt is the app's requirements plus pytest, so `npm test` works.
+run(venvPython, ["-m", "pip", "install", "-r", "backend/requirements-dev.txt", "--quiet"]);
 
 console.log("[mindmirror] Installing frontend dependencies …");
 run(isWin ? "npm.cmd" : "npm", ["--prefix", "frontend", "install"]);
 
-console.log("\n[mindmirror] Setup complete. Run `npm run dev` to start.");
+console.log(
+  "\n[mindmirror] Setup complete. Run `npm run preflight` to check everything, then `npm run dev` to start."
+);

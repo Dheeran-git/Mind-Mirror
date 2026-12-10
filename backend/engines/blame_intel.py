@@ -84,6 +84,50 @@ def record(
         _save(path, data)
 
 
+# Demo history written on first run, so author history has something to show
+# before any real push has been analysed. Each row: (author, days ago, branch,
+# scanner rule whose title is the finding, action taken). Days are counted
+# back from the moment of seeding, so the entries meant to count fall inside
+# the 30-day window and the older ones show as history without adding weight.
+_SEED_ROWS: tuple[tuple[str, int, str, str, str], ...] = (
+    ("junior_dev", 21, "main", "SECRET_AWS", "BLOCK_BUILD"),
+    ("junior_dev", 12, "main", "SECRET_AWS", "BLOCK_BUILD"),
+    ("junior_dev", 5, "hotfix/config", "SECRET_AWS", "BLOCK_BUILD"),
+    ("dev_team", 16, "feature/cleanup", "WEAK_HASH", "SUGGEST_FIX"),
+    ("dev_team", 9, "hotfix/import", "UNSAFE_EXEC_BARE", "BLOCK_BUILD"),
+    ("senior_dev", 64, "feature/profile", "SQL_INJECTION_CONCAT", "SUGGEST_FIX"),
+    ("senior_dev", 41, "feature/search", "OPEN_REDIRECT", "SUGGEST_FIX"),
+    ("maya_chen", 14, "feature/api-v2", "CORS_WILDCARD", "SUGGEST_FIX"),
+    ("priya_r", 7, "feature/onboard", "DEBUG_FLAG", "ALERT_TEAM"),
+)
+
+
+def seed_entries(now: datetime | None = None) -> list[dict]:
+    """The demo history, dated relative to `now`."""
+    from . import risk_engine  # here, not at import: only seeding needs the rule titles
+
+    titles = {rule[0]: rule[1] for rule in risk_engine._RULES}
+    now = now or datetime.utcnow()
+    rows = sorted(_SEED_ROWS, key=lambda r: -r[1])  # oldest first, like a real log
+    return [
+        {
+            "ts": (now - timedelta(days=days, hours=3)).isoformat(),
+            "author": author,
+            "branch": branch,
+            "vuln_type": titles.get(rule_id, rule_id),
+            "action": action,
+            "seed": True,
+        }
+        for author, days, branch, rule_id, action in rows
+    ]
+
+
+def seed(path: Path) -> None:
+    """Replace the blame log with the demo history."""
+    with _LOCK:
+        _save(path, {"entries": seed_entries()})
+
+
 def all_authors(path: Path) -> list[dict]:
     with _LOCK:
         data = _load(path)
