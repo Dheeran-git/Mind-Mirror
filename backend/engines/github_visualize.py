@@ -15,6 +15,7 @@ import httpx
 
 from . import code_quality, risk_engine, sca
 from .github import _auth_headers, _safe_json, GithubError
+from .source_text import normalize_source
 
 log = logging.getLogger("mindmirror.visualize")
 
@@ -800,7 +801,7 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
                     text = data.decode("utf-8")
                 except Exception:
                     return entry, None
-                return entry, text
+                return entry, normalize_source(text)
 
         fetched = await asyncio.gather(*[_fetch_one(e) for (e, _) in picked])
 

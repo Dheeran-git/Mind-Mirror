@@ -71,20 +71,42 @@ def check_python() -> bool:
     return True
 
 
+# Settings from the providers this project used before Claude. They are ignored
+# now; finding them usually means .env still needs its Anthropic key.
+_OLD_SETTINGS = ("GROQ_API_KEY", "GROQ_MODEL", "NEBIUS_API_KEY", "NEBIUS_BASE_URL", "NEBIUS_MODEL")
+
+
 def check_config() -> None:
     from backend import config
 
     section("Configuration (.env)")
     root = config.PROJECT_DIR
-    if (root / ".env").exists() or (config.BACKEND_DIR / ".env").exists():
+    in_file: dict[str, str] = {}
+    for path in config.ENV_FILES:
+        in_file.update(config.read_env_file(path))
+    if config.ENV_FILES:
         say(OK, ".env file found")
     else:
-        say(WARN, "No .env file", "Copy .env.example to .env and fill it in. Without it the app runs on the simulator, without GitHub sign-in.")
+        # Windows hides file extensions, so a .env made in Notepad is often really ".env.txt".
+        misnamed = [n for n in (".env.txt", "env", "env.txt", ".env.example.txt") if (root / n).is_file()]
+        if misnamed:
+            say(FAIL, f"Found \"{misnamed[0]}\" but no file named exactly \".env\"",
+                f"Rename it to .env (in a terminal: {'ren' if os.name == 'nt' else 'mv'} {misnamed[0]} .env).")
+        else:
+            say(WARN, "No .env file", "Copy .env.example to .env and fill it in. Without it the app runs on the simulator, without GitHub sign-in.")
 
-    has_key = bool(os.getenv("ANTHROPIC_API_KEY", "").strip() or os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip())
+    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    has_key = bool(key or os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip())
+    old = [name for name in _OLD_SETTINGS if in_file.get(name, "").strip()]
     if config.LLM_ENABLED:
         say(OK, f"LLM agent: Claude ({config.LLM_MODEL}, effort {config.LLM_EFFORT})",
             "API key: set" if has_key else "No key in the environment; relying on a saved `ant auth login` profile.")
+        if key and not key.startswith("sk-ant-"):
+            say(WARN, "ANTHROPIC_API_KEY does not look like an Anthropic key (they start with sk-ant-)",
+                "Copy the key again from https://console.anthropic.com/settings/keys, with no quotes or spaces around it.")
+        if "claude" not in config.LLM_MODEL.lower():
+            say(WARN, f"LLM_MODEL is \"{config.LLM_MODEL}\", which is not a Claude model",
+                f"Delete the LLM_MODEL line from .env to use the default ({config.DEFAULT_LLM_MODEL}).")
         say(OK, "The LLM reads the pushed code" if config.LLM_SEND_CODE
             else "The LLM sees the scan report only (LLM_SEND_CODE=false)")
     elif has_key:
@@ -93,6 +115,12 @@ def check_config() -> None:
     else:
         say(WARN, "No ANTHROPIC_API_KEY: the LLM agent will be the built-in simulator",
             "Add ANTHROPIC_API_KEY=... to .env for the real model. Everything else works without it.")
+    if old:
+        say(WARN, f"Settings from an earlier LLM provider are ignored: {', '.join(old)}",
+            "The LLM agent is Claude now and reads ANTHROPIC_API_KEY only. Those lines can be deleted.")
+    if config.LLM_TIMEOUT_REQUESTED < config.LLM_TIMEOUT_MIN_SEC:
+        say(OK, f"LLM_TIMEOUT_SEC={config.LLM_TIMEOUT_REQUESTED:g} is too short for Claude; using {config.LLM_TIMEOUT_SEC:g} s",
+            "Delete the LLM_TIMEOUT_SEC line from .env to use the default (30).")
     say(OK, f"Demo scenarios: {'simulator for all five' if config.SCENARIO_LLM == 'simulate' else 'live LLM, except scripted scenario 3'}")
 
     if config.GITHUB_ENABLED:
@@ -124,8 +152,10 @@ def check_ports() -> None:
             s.settimeout(0.5)
             busy = s.connect_ex(("127.0.0.1", port)) == 0
         if busy:
+            free = (f"netstat -ano | findstr :{port}   then   taskkill /F /PID <the last number>"
+                    if os.name == "nt" else f"lsof -ti:{port} | xargs kill")
             say(WARN, f"Port {port} is already in use",
-                f"If that is MindMirror's {what} already running, fine. Otherwise stop whatever holds it.")
+                f"If that is MindMirror's {what} already running, fine. Otherwise free it:\n         {free}")
         else:
             say(OK, f"Port {port} is free ({what})")
 
@@ -315,6 +345,14 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="skip every check that needs the network")
     parser.add_argument("--reset", action="store_true", help="also reset the demo state to first-run")
     args = parser.parse_args()
+
+    # A model's reply can hold characters the Windows console code page lacks;
+    # print a "?" for those instead of stopping with an encoding error.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     print("MindMirror preflight")
     if check_python():

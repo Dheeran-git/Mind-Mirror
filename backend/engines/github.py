@@ -12,6 +12,8 @@ from typing import Any
 
 import httpx
 
+from .source_text import normalize_source
+
 log = logging.getLogger("mindmirror.github")
 
 _GH_API = "https://api.github.com"
@@ -277,7 +279,7 @@ async def fetch_latest_commit_changes(
             out_files.append({
                 "path": path, "status": status,
                 "additions": additions, "deletions": deletions,
-                "content": text,
+                "content": normalize_source(text),
                 "skipped_reason": None,
             })
 

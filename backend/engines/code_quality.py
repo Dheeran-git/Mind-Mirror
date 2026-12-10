@@ -62,6 +62,7 @@ import tokenize
 from pathlib import PurePosixPath
 
 from . import py_scan
+from .source_text import normalize_source
 
 SOURCE_LANGS: frozenset[str] = frozenset({
     "python", "javascript", "typescript", "go", "rust", "java", "ruby", "php",
@@ -847,6 +848,7 @@ def analyze_file(path: str, lang: str, code: str) -> dict:
 
 
 def _analyze_file(path: str, lang: str, code: str) -> dict:
+    code = normalize_source(code)
     if "\x00" in code:
         return _empty_file(path, lang)
     lines = code.splitlines()
@@ -905,7 +907,7 @@ _TRIVIAL_LINE = re.compile(
 
 
 def _significant(code: str, lang: str) -> list[tuple[int, str]]:
-    plain, _skel, _comments = _split(code, lang)
+    plain, _skel, _comments = _split(normalize_source(code), lang)
     out: list[tuple[int, str]] = []
     for i, ln in enumerate(plain, 1):
         text = " ".join(ln.split())

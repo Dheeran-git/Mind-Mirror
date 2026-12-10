@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 from . import py_scan, sca
 from .risk_engine import RiskResult
+from .source_text import normalize_source
 
 MAX_FUNCTION_NODES = 8
 MAX_INPUT_NODES = 4
@@ -329,6 +330,7 @@ def _privilege_gaps(code_lines: list[str], funcs: list[Func]) -> list[str]:
 
 def build_graph(code: str, risk: RiskResult) -> dict:
     """Construct nodes + edges that the frontend renders in ReactFlow."""
+    code = normalize_source(code)
     lines = code.splitlines()
     nodes: list[Node] = [
         Node(

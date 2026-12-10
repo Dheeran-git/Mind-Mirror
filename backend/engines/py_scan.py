@@ -30,6 +30,8 @@ import re
 import tokenize
 import warnings
 
+from .source_text import normalize_source
+
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 # keywords assembled from fragments, as in risk_engine
@@ -80,6 +82,7 @@ _RANDOM_FUNCS = {"random", "randint", "randrange", "choice", "choices", "getrand
 
 def parse(code: str) -> ast.Module | None:
     """The syntax tree, or None when the text is not Python that parses."""
+    code = normalize_source(code)
     try:
         with warnings.catch_warnings():
             # the code being scanned may use invalid escapes and the like;

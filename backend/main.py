@@ -42,6 +42,7 @@ from .schemas import (
     SarifAnalyzeRequest,
 )
 from .engines.clock import utcnow
+from .engines.source_text import normalize_source
 
 log = logging.getLogger("mindmirror.api")
 
@@ -412,7 +413,7 @@ async def _decide(
 @app.post("/api/analyze")
 async def analyze(req: AnalyzeRequest) -> dict:
     t0 = time.perf_counter()
-    code = req.code or ""
+    code = normalize_source(req.code or "")
     push_time = req.push_time or utcnow()
     deadline = req.deadline or (push_time + timedelta(hours=8))
 

@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass
 
 from . import py_scan
+from .source_text import normalize_source
 
 Severity = str  # critical | high | medium | low | info
 
@@ -865,6 +866,7 @@ def _in_spans(spans: list[tuple[int, int]], starts: list[int], pos: int) -> bool
 
 def scan(code: str) -> RiskResult:
     """Run all rules over `code` and produce a RiskResult."""
+    code = normalize_source(code)
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
     lines = _lines(code)
