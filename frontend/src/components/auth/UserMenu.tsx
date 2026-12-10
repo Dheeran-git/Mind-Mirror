@@ -7,6 +7,7 @@ import { cx } from "@/lib/format";
 export function UserMenu({ variant = "nav" }: { variant?: "nav" | "sidebar" }) {
   const { user, signOut } = useAuth();
   const [open, setOpen] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -41,11 +42,22 @@ export function UserMenu({ variant = "nav" }: { variant?: "nav" | "sidebar" }) {
         aria-haspopup="menu"
         aria-expanded={open}
       >
-        <img
-          src={user.avatar_url}
-          alt={user.login}
-          className="w-7 h-7 rounded-pill bg-surface-2 object-cover"
-        />
+        {user.avatar_url && !avatarFailed ? (
+          <img
+            src={user.avatar_url}
+            alt={user.login}
+            onError={() => setAvatarFailed(true)}
+            className="w-7 h-7 rounded-pill bg-surface-2 object-cover shrink-0"
+          />
+        ) : (
+          // No picture (offline, or GitHub did not send one): the initial instead.
+          <span
+            aria-hidden
+            className="w-7 h-7 rounded-pill bg-amber-100 text-amber-800 grid place-items-center text-[12px] font-semibold uppercase shrink-0"
+          >
+            {(user.name || user.login).trim().charAt(0) || "?"}
+          </span>
+        )}
         <div className="min-w-0 flex-1 text-left">
           <div className="text-[13px] font-medium text-ink-1 truncate leading-tight">
             {user.name || user.login}

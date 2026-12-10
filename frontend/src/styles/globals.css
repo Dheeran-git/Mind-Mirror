@@ -97,3 +97,27 @@
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Repository architecture map: edges never take the pointer, and the tiles a
+   hovered file is connected to are outlined in the colour of their edge. */
+.mm-repo-map .react-flow__edge {
+  pointer-events: none;
+}
+.mm-repo-map .react-flow__node-file {
+  transition: opacity 120ms ease-out;
+}
+.mm-repo-map .react-flow__node-file.mm-dim {
+  opacity: 0.4;
+}
+.mm-repo-map .react-flow__node-file.mm-self > div {
+  outline: 2px solid var(--dds-ink-1);
+  outline-offset: 1px;
+}
+.mm-repo-map .react-flow__node-file.mm-imports > div {
+  outline: 2px solid #2c6ed0;
+  outline-offset: 1px;
+}
+.mm-repo-map .react-flow__node-file.mm-imported-by > div {
+  outline: 2px solid #f67e0e;
+  outline-offset: 1px;
+}

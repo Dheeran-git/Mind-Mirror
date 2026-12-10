@@ -587,7 +587,10 @@ function DeploymentRow({ d }: { d: RepoDeployment }) {
               {d.creator_avatar_url && (
                 <img
                   src={d.creator_avatar_url}
-                  alt={d.creator_login}
+                  alt=""
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                  }}
                   className="w-3.5 h-3.5 rounded-pill object-cover"
                 />
               )}

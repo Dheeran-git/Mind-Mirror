@@ -3,6 +3,7 @@ through the risk engine, and builds a node/edge graph with import relations.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import json
@@ -13,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from . import code_quality, risk_engine, sca
+from . import code_quality, py_scan, risk_engine, sca
 from .github import _auth_headers, _safe_json, GithubError
 from .source_text import normalize_source
 
@@ -28,6 +29,9 @@ _TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 # scan in ~8–12 s on a warm connection.
 MAX_FILES = 200
 MAX_FILE_BYTES = 120_000
+# Findings carried per file in the response. High enough that a file's list
+# is complete in practice (the summary line counts all of them).
+MAX_FINDINGS_PER_FILE = 40
 CONCURRENCY = 8
 
 # Extensions we understand (scanner or import heuristics).
@@ -198,6 +202,23 @@ _JAVA_IMPORT_RX = re.compile(r"^\s*import\s+([\w.]+);", re.MULTILINE)
 def _extract_imports(path: str, lang: str, code: str) -> list[str]:
     """Return raw import specifiers (not yet resolved to files in the set)."""
     if lang == "python":
+        tree = py_scan.parse(code)
+        if tree is not None:
+            # From the syntax tree, with the imported names: in
+            # `from .engines import risk_engine, arbiter` the names are the
+            # modules, and the edge belongs to them, not to the package.
+            specs: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    specs.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    base = "." * node.level + (node.module or "")
+                    for alias in node.names:
+                        if alias.name == "*":
+                            specs.append(base)
+                        else:
+                            specs.append(f"{base}.{alias.name}" if node.module else f"{base}{alias.name}")
+            return [spec for spec in specs if spec.strip(".")]
         hits: list[str] = []
         for m in _PY_IMPORT_RX.finditer(code):
             hits.append(m.group("from") or m.group("imp") or "")
@@ -244,7 +265,8 @@ def _resolve_python_import(
     dir_parts = [p for p in importer_dir_str.split("/") if p and p != "."]
 
     # --- Relative imports (leading dot(s)) ---
-    if parts and parts[0] == "":
+    relative = bool(parts) and parts[0] == ""
+    if relative:
         ups = 0
         while ups < len(parts) and parts[ups] == "":
             ups += 1
@@ -271,8 +293,11 @@ def _resolve_python_import(
                 return guess
         # Drop the trailing segment — it's often a class/function symbol,
         # not a module (`from foo.bar import Baz` → look for foo/bar.py).
+        # Only a segment of the import itself may be dropped: for `import os`
+        # inside backend/, dropping "os" from "backend/os" would point every
+        # library import at the package's own __init__.py.
         sub = candidate.split("/")
-        if len(sub) > 1:
+        if len(sub) > 1 and (relative or len(parts) > 1):
             trimmed = "/".join(sub[:-1])
             for guess in (f"{trimmed}.py", f"{trimmed}/__init__.py"):
                 if guess in index:
@@ -862,7 +887,7 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
                     # "before" diff instead of a hardcoded template.
                     "evidence": v.get("evidence"),
                 }
-                for v in scan["vulnerabilities"][:6]
+                for v in scan["vulnerabilities"][:MAX_FINDINGS_PER_FILE]
             ],
             "summary_line": scan["summary"],
         })

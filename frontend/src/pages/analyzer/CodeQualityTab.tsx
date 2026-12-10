@@ -1,13 +1,6 @@
 import { useMemo } from "react";
 import { motion } from "framer-motion";
 import {
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-} from "recharts";
-import {
   AlertTriangle,
   ArrowUpDown,
   Bug,
@@ -91,6 +84,63 @@ function buildLangMix(viz: RepoVisualization): LangRow[] {
   return Object.entries(by)
     .map(([lang, v]) => ({ lang, files: v.files, loc: v.loc, fill: langColour(lang) }))
     .sort((a, b) => b.loc - a.loc);
+}
+
+/**
+ * Share of the code per language, largest first. One bar per language on a
+ * common scale: with nine languages, several of them under one percent, bars
+ * can be compared where pie slices cannot. The tail is folded into "other".
+ */
+function LanguageBars({ rows }: { rows: LangRow[] }) {
+  const total = rows.reduce((sum, r) => sum + r.loc, 0);
+  const shown = rows.length > 8 ? rows.slice(0, 7) : rows;
+  const rest = rows.slice(shown.length);
+  const list = rest.length
+    ? [
+        ...shown,
+        {
+          lang: `other (${rest.length})`,
+          files: rest.reduce((sum, r) => sum + r.files, 0),
+          loc: rest.reduce((sum, r) => sum + r.loc, 0),
+          fill: "",
+        },
+      ]
+    : shown;
+  const top = Math.max(1, ...list.map((r) => r.loc));
+  if (total <= 0) {
+    return <div className="text-[13px] text-ink-3 py-6">No lines of code were counted.</div>;
+  }
+  return (
+    <ul className="flex flex-col gap-2.5 py-2">
+      {list.map((r) => {
+        const share = (r.loc / total) * 100;
+        return (
+          <li
+            key={r.lang}
+            className="grid grid-cols-[104px_1fr_212px] items-center gap-3"
+            title={`${r.lang}: ${r.loc.toLocaleString()} lines in ${r.files} file${r.files === 1 ? "" : "s"}`}
+          >
+            <span className="text-[12px] font-mono text-ink-2 truncate">{r.lang}</span>
+            <span className="h-2 rounded-pill bg-surface-2 overflow-hidden" aria-hidden>
+              <span
+                className="block h-full rounded-pill bg-info"
+                style={{ width: `${Math.max(1, (r.loc / top) * 100)}%` }}
+              />
+            </span>
+            <span className="text-[12px] tabular text-right whitespace-nowrap">
+              <span className="font-semibold text-ink-1">
+                {share >= 10 ? share.toFixed(0) : share.toFixed(1)}%
+              </span>
+              <span className="text-ink-3">
+                {" "}
+                · {r.loc.toLocaleString()} LOC · {r.files} file{r.files === 1 ? "" : "s"}
+              </span>
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 function buildLargestFiles(viz: RepoVisualization, limit = 10): LargestFile[] {
@@ -329,36 +379,7 @@ export function CodeQualityTab() {
                 subtitle={`LOC share across ${langMix.length} language${langMix.length === 1 ? "" : "s"}`}
               />
               <CardBody className="pt-1">
-                <ResponsiveContainer width="100%" height={240}>
-                  <PieChart>
-                    <Pie
-                      data={langMix}
-                      dataKey="loc"
-                      nameKey="lang"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={60}
-                      outerRadius={100}
-                      paddingAngle={2}
-                    >
-                      {langMix.map((d) => (
-                        <Cell key={d.lang} fill={d.fill} />
-                      ))}
-                    </Pie>
-                    <Tooltip formatter={(v: number) => [`${v.toLocaleString()} LOC`]} />
-                  </PieChart>
-                </ResponsiveContainer>
-                <div className="mt-2 flex flex-wrap gap-2 justify-center text-[12px] text-ink-3">
-                  {langMix.map((d) => (
-                    <span key={d.lang} className="inline-flex items-center gap-1.5">
-                      <span
-                        className="w-2.5 h-2.5 rounded-pill"
-                        style={{ background: d.fill }}
-                      />
-                      {d.lang} · {d.files} file{d.files === 1 ? "" : "s"}
-                    </span>
-                  ))}
-                </div>
+                <LanguageBars rows={langMix} />
               </CardBody>
             </Card>
 
