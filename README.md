@@ -2,202 +2,242 @@
 
 > **The autonomous CI/CD decision engine.** Every scanner flags a risk and waits for a human. MindMirror decides — and shows you why.
 
-A production-grade prototype built by **Team Resolute
-Resolvers** (S Dheeran · Sandesh S Patrot · Roshan George · Revanth Vishnu
-Reddy C B). It runs a dual-agent decision pipeline (a Q-learning agent that
-starts from a rule matrix + a contextual LLM agent), a live arbiter debate when
-they disagree, blast-radius
-prediction, deadline-aware deployment windows, pre-armed rollback plans, and
-persistent risk-debt tracking — all behind a single React Flow dashboard.
+A working prototype built by **Team Resolute Resolvers** (S Dheeran · Sandesh S
+Patrot · Roshan George · Revanth Vishnu Reddy C B).
 
-## Stack at a glance
+A code push goes in. Out comes one action (block, alert, suggest a fix, apply
+the fix, stage the rollout, pass) together with everything needed to review
+it: what the scanner found, how the risk flows through the code, what breaks
+if it ships, what a reinforcement-learning agent and an LLM agent each decided
+and why, how their disagreement was settled, what the deadline changes, and
+the rollback plan.
 
-- **Backend** — FastAPI · Python 3.10+ · Claude (`claude-opus-5-5`, via the
-  Anthropic API) with a scenario-aware simulator as fallback.
-- **Frontend** — React 18 · Vite · TypeScript · Tailwind (wired to the
-  Dheeran Design System tokens) · ReactFlow · Framer Motion · Lucide icons.
-- **Zero hard deps.** No bandit, no semgrep, no Docker — the risk engine is a
-  portable pure-Python scanner, and the LLM call degrades gracefully to a
-  deterministic simulator when you don't have a key.
+Full documentation: [PROJECT.md](PROJECT.md). Deployment: [DEPLOY.md](DEPLOY.md).
 
 ## Quick start
 
-**Prereqs:** Node 18+, Python 3.10+.
+**You need:** Node 18 or newer, Python 3.10 or newer (3.10 to 3.14 are tested).
+The commands are the same on Windows, macOS and Linux.
 
 ```bash
-# 1. Clone / cd into this folder.
-cd mindmirror
-
-# 2. Create virtualenv + install backend deps + install frontend deps.
-npm run setup                 # Windows
-# or:  npm run setup:posix    # macOS / Linux
-
-# 3. (Optional) Use Claude for real LLM reasoning.
-cp .env.example .env
-# then either sign in with `ant auth login` and set LLM_ENABLED=true in .env,
-# or paste a Claude Console API key into ANTHROPIC_API_KEY
-
-# 4. Boot backend + frontend together.
-npm run dev
+npm run setup       # virtualenv + backend and frontend dependencies + a .env to fill in
+npm run preflight   # checks everything, including one real Claude request
+npm run dev         # backend on :8000, app on http://localhost:5173
 ```
 
-The app is served at **http://localhost:5173**. The API lives at
-`http://localhost:8000/api/*` and Vite proxies `/api/*` through transparently
-so the frontend works the same in dev and production.
+Open **http://localhost:5173** and click **Open the analyzer**: it starts in the
+Playground, which needs no sign-in.
 
-Without Claude credentials, the LLM agent simulates scenario-faithful
-responses — you can demo the product with zero external dependencies. Every
-decision says which one answered: `anthropic/<model>` or `simulation/rules@v1`.
+`npm run setup` creates `.env` from `.env.example` if there is none. Two
+settings matter, and both are optional:
 
-### Running a quick scenario sanity check
-
-```bash
-# With the backend already running on :8000
-npm run test:scenarios
-```
-
-You should see all five scenarios land on their expected final actions:
-
-| Scenario | Expected | What happens |
+| Setting | What it turns on | Without it |
 |---|---|---|
-| `s1-aws-secret` | `BLOCK_BUILD` | AWS key on main — both agents agree instantly |
-| `s2-sql-injection` | `SUGGEST_FIX` | Senior dev, feature branch — LLM wins the debate |
-| `s3-obfuscated-exec` | `BLOCK_BUILD` | LLM gets fooled by docstring — RL catches it |
-| `s4-tight-deadline` | `AUTO_FIX` | 15 min to go — simple fix auto-applied |
-| `s5-comfortable-window` | `STAGED_DEPLOY` | 16 h buffer — canary at 2 AM, 5% → 25% → 100% |
+| `ANTHROPIC_API_KEY` | The LLM agent is a real Claude model that reads the pushed code | A built-in rule simulator answers, and every card says so |
+| `GITHUB_CLIENT_ID` | "Sign in with GitHub" and the repository tabs | The Playground and the demo scenarios still work |
 
-## (Optional) GitHub sign-in + real repo analysis
+`npm run preflight` tells you in plain words what is set, what is missing and
+what the app will do about it. It never prints a key.
 
-MindMirror can sign in with GitHub (Device Flow — no callback URL needed, so
-it works through any Cloudflare quick tunnel) and then analyze the latest
-commit diff of any repo you can access. If you skip this section, the
-product works unchanged — just without the GitHub surface.
+## What to try
 
-**One-time setup:**
+**Playground** (no sign-in). Paste any code, or pick one of nine examples
+(Flask, Express, leaked secrets, obfuscated execution, weak crypto, SSRF and
+path traversal, vulnerable dependencies, Kubernetes, clean code), set the
+author, branch and time to deadline, and press *Analyze push*. The result
+shows every stage of the pipeline. It also accepts a SARIF report from another
+scanner instead of code.
 
-1. Go to
-   [github.com/settings/developers](https://github.com/settings/developers)
-   → **New OAuth App**.
-2. Name it (e.g., `MindMirror`). Homepage and Callback URL can be
-   `http://localhost:5173` — Device Flow ignores the callback but GitHub
-   requires a value.
-3. Save, then open the app and check **"Enable Device Flow"**.
-4. Copy the **Client ID** into `mindmirror/.env`:
-   ```
-   GITHUB_CLIENT_ID=Iv1.xxxxxxxxxxxxxxxx
-   ```
-   No client secret is required.
-5. Restart the backend. `/api/health` now shows `github_enabled: true`.
+**The five demo scenarios**, on the landing page and in the Playground:
 
-**Use it:**
+| Scenario | Final action | Decided by | What it shows |
+|---|---|---|---|
+| 1. AWS key on `main` | `BLOCK_BUILD` | safety rule | A leaked secret is blocked whatever anyone says |
+| 2. SQL injection, senior dev, feature branch | `SUGGEST_FIX` | the agents | RL says alert, the LLM reads the context, the arbiter sides with the LLM |
+| 3. Obfuscated dynamic execution | `BLOCK_BUILD` | the agents | The LLM answer here is **scripted** to say "pass", to show the arbiter refusing to be talked down on a critical finding |
+| 4. 15 minutes to the deadline | `AUTO_FIX` | the deadline | A one-line fix is applied instead of blocking the release |
+| 5. 16 hours to the deadline | `STAGED_DEPLOY` | the deadline | A canary rollout at 02:00, 5% → 25% → 100% |
 
-- Click **Sign in with GitHub** in the top nav (or in the analyzer sidebar).
-- A modal shows an 8-character code and an **Open GitHub** button; click
-  it, paste the code on `github.com/login/device`, approve the scopes.
-- The modal auto-closes; your avatar + login appear in place of the
-  Sign in button.
-- In `/app`, a new **My repos** section lists your repositories. Each row
-  has two actions:
-  - **Analyze latest commit** — MindMirror fetches the most recent commit
-    on the default branch, grabs the changed files (up to 6, capped at
-    200 KB each), and runs each through the full decision pipeline.
-  - **Visualize** — scans every code file in the repo (up to 40, capped
-    at 120 KB each) through the risk engine and draws an interactive
-    architecture graph: one node per file, colored by severity
-    (critical/high/medium/low/safe), with edges for import relationships
-    between files. Click any node for its findings and fix hints.
+**The RL agent.** *What the RL agent has learned* lists its Q-table row by row,
+and *Watch the RL agent learn* runs 20,000 synthetic pushes in a sandbox and
+plots three agents: the fixed rules, the rules plus Q-learning, and Q-learning
+from scratch.
 
-## Production build
+**Your own repositories** (after signing in with GitHub): pick a repository in
+the top bar. MindMirror analyses the latest commit and scans the default
+branch.
 
-```bash
-npm run build
-# The backend can serve the compiled React bundle directly:
-npm run start
-# → http://localhost:8000
+| Tab | What it shows |
+|---|---|
+| Overview | Issue counts and a per-folder breakdown |
+| Flow graph | The architecture map: files grouped by folder, coloured by risk; point at a file to trace its imports |
+| Analysis | The full decision for each file of the latest commit |
+| Deployment | Deployment window, canary plan, rollback plan, real GitHub deployments |
+| History | Every decision made, and each author's recurring patterns |
+| Security report | Code findings, infrastructure findings, secrets, vulnerable dependencies, the package list |
+| Code quality | Cyclomatic complexity, documentation, antipatterns, duplicated code, maintainability grade |
+| Auto AI suggestions | A proposed fix per finding, and a button that opens a real pull request |
+| AI exploitation | Ask the LLM a security question about the scanned repository |
+
+## How a decision is made
+
+```
+code + author + branch + deadline
+  → scanner            findings and a 0–100 risk score
+  → flow graph         how untrusted input reaches a dangerous call
+  → blast radius       which services and how many sessions are exposed
+  → author history     has this author shipped this kind of bug recently
+  → RL agent           Q-learning over the scanner's numbers        (about 1 ms)
+    LLM agent          Claude, reading the code and the context     (one API call)
+  → arbiter            agree → done; disagree → one rule decides
+  → deployment window  tight (< 2 h) or comfortable; fix or canary plan
+  → final action       the agents' verdict reconciled with the deadline
+  → rollback plan, risk debt, history
 ```
 
-This writes a static bundle to `frontend/dist/` and the backend's SPA
-fall-through serves it. Single binary, single port — fine to host on one
-small container.
+Three rules settle everything, and the result names which one applied:
+
+1. **Safety.** An exposed secret is blocked, always.
+2. **The arbiter.** On a high-stakes push (secret, critical finding, production
+   branch, or more than 75% of sessions exposed) the more cautious agent wins.
+   On any other push the LLM wins, because it has read the code.
+3. **The deadline.** With under two hours left, a mechanical one-line fix is
+   applied rather than blocking; with fourteen or more hours and nothing
+   critical, the change ships as a staged rollout. A deadline never waves
+   through a change the agents flagged: the stricter verdict stands.
+
+## What is real and what is illustrative
+
+Real, computed from the input every time:
+
+- **Scanner.** 53 text rules, 13 JavaScript/TypeScript rules and 20 checks on
+  the Python syntax tree that follow request data to the call that uses it.
+  Secrets, injection, code execution, deserialization, XSS, path traversal,
+  SSRF, weak crypto, infrastructure files (Docker, Kubernetes, Terraform) and
+  vulnerable dependencies.
+- **Dependency vulnerabilities.** Looked up live in [OSV.dev](https://osv.dev);
+  when it cannot be reached, a bundled snapshot of 282 advisories for 184
+  packages is used and the report says so.
+- **Code quality.** Exact cyclomatic complexity for Python (from the syntax
+  tree), estimated for other languages; documentation coverage, antipatterns,
+  duplicated blocks.
+- **The RL agent.** Tabular Q-learning over 1,152 states that starts from a
+  decision matrix and 37 expert examples, updates on every decision, and is
+  never random.
+- **The LLM agent.** One Claude request per decision, with the code in the
+  prompt. Each answer is labelled with the model that gave it.
+- **GitHub.** Sign-in, repository list, commit analysis, repository scan, and
+  pull requests opened on your repository.
+
+Illustrative, and labelled as such in [PROJECT.md §24](PROJECT.md#24-limits--honest-caveats):
+the blast radius (a fixed nine-service map), deployment windows and rollback
+plans (generated plans; nothing is deployed), risk debt, the seeded author
+history, the RL agent's hand-written reward, and scenario 3's scripted LLM
+answer.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `npm run setup` | One-time install. Safe to run again |
+| `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, OSV and GitHub |
+| `npm run dev` | Backend (auto-reload) and frontend dev server |
+| `npm run build` then `npm run start` | Production build served by the backend alone on http://localhost:8000 |
+| `npm test` | The backend test suite (471 tests, no network or key needed) |
+| `npm run test:scenarios` | The five scenarios against the running backend |
+| `npm run reset-demo` | Empty history, starting risk debt, seeded authors, untrained RL agent |
+| `npm run typecheck` | TypeScript check of the frontend |
+
+## Configuration
+
+Everything lives in `.env` (see `.env.example` for the full list).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | none | Claude key. The app never logs or returns it |
+| `LLM_MODEL` | `claude-opus-5-5` | Claude model id |
+| `LLM_EFFORT` | `low` | How much the model thinks: low, medium, high, xhigh, max |
+| `LLM_TIMEOUT_SEC` | `30` | After this the simulator answers and the card says so (minimum 20) |
+| `LLM_SEND_CODE` | `true` | `false`: the LLM sees the scan report only and the code never leaves the machine |
+| `SCENARIO_LLM` | `live` | `simulate`: the five scenarios always use the simulator, so every run is identical |
+| `SCA_ONLINE` | `true` | `false`: dependency lookups use the bundled snapshot only |
+| `RL_EXPLORE` | `false` | `true`: the RL agent also learns about actions it did not take |
+| `GITHUB_CLIENT_ID` | none | Client ID of a GitHub OAuth app with Device Flow enabled |
+
+### GitHub sign-in (one-time)
+
+1. [github.com/settings/developers](https://github.com/settings/developers) → **New OAuth App**.
+2. Any name; Homepage and Callback URL `http://localhost:5173` (Device Flow
+   ignores the callback, but GitHub requires a value).
+3. Open the app and tick **Enable Device Flow**.
+4. Put the **Client ID** in `.env` as `GITHUB_CLIENT_ID=...`. No client secret
+   is needed.
+5. Restart the backend.
+
+Signing in shows an 8-character code to enter at `github.com/login/device`.
+The token stays in the browser and is sent with each request; the server does
+not store it.
+
+## If something goes wrong
+
+Run `npm run preflight` first: it names the problem and the fix.
+
+| Symptom | Cause and fix |
+|---|---|
+| The LLM card says *Built-in simulator* | No key, or Claude did not answer. The card gives the reason; preflight tests the key |
+| `Port 8000 is already in use` | An old backend is still running. Windows: `netstat -ano \| findstr :8000`, then `taskkill /F /PID <number>` |
+| Preflight says it found `.env.txt` | Notepad added `.txt`. Rename the file to exactly `.env` |
+| The Security report says *offline snapshot* | OSV.dev could not be reached. Results come from the bundled advisories |
+| "Cannot reach the MindMirror backend" in the app | The backend stopped. Look at the terminal running `npm run dev` |
+| GitHub sign-in is missing | `GITHUB_CLIENT_ID` is not set, or Device Flow is not enabled on the OAuth app |
+
+## Tests and evaluation
+
+`npm test` runs 471 tests: the scanner on some 130 vulnerable and benign
+snippets, the decision rules, the RL agent, the request shapes sent to Claude,
+dependency lookups, code quality, the HTTP surface and settings handling.
+
+`eval/` holds an evaluation kit for measuring decisions on 160 real
+vulnerable/fixed Python functions from the CleanVul dataset, a labelling page
+for human gold labels, and a study of whether a misleading docstring fools the
+LLM. See [eval/README.md](eval/README.md). The scanner-only baselines are in
+`eval/results/`; the LLM runs need an API key and have not been run yet.
 
 ## Project layout
 
 ```
-mindmirror/
-├── backend/
-│   ├── main.py                   FastAPI app, all routes
-│   ├── schemas.py                pydantic request/response models
-│   ├── config.py                 env loading + logging
-│   ├── engines/
-│   │   ├── risk_engine.py        pure-Python OWASP-style scanner
-│   │   ├── ast_parser.py         AST → 5-layer flow graph
-│   │   ├── blast_radius.py       service dependency graph + impact
-│   │   ├── rl_agent.py           Q-learning agent over a rule-matrix prior
-│   │   ├── llm_agent.py          Claude + scenario-aware simulator fallback
-│   │   ├── arbiter.py            conflict detection + debate transcript
-│   │   ├── deploy_window.py      tight vs comfortable mode
-│   │   ├── rollback.py           pre-armed rollback plan generator
-│   │   ├── debt_tracker.py       persistent risk-debt
-│   │   └── blame_intel.py        author/repo/vuln history
-│   ├── data/
-│   │   ├── scenarios.json        the 5 seeded demo scenarios
-│   │   ├── debt.json             persistent risk-debt state
-│   │   └── blame_log.json        author/vuln history
-│   └── tests/test_engines.py     end-to-end API sanity tests
-├── frontend/
-│   ├── src/
-│   │   ├── pages/                Marketing landing + Analyzer dashboard
-│   │   ├── components/ui/        DDS primitives (Button, Card, Chip, …)
-│   │   ├── components/layout/    sidebar · topbar · marketing nav
-│   │   ├── components/marketing/ hero · features · flow · scenarios · pricing
-│   │   ├── components/analyzer/  risk-meter · flow-graph · agents · debate · …
-│   │   ├── lib/                  api client · types · motion variants · format
-│   │   └── styles/tokens.css     DDS tokens — the single visual source of truth
-├── scripts_smoke.py              five-scenario live smoke test
-├── .env.example
-├── package.json                  root dev orchestration
-└── README.md
+backend/
+  main.py                 routes, the pipeline, the final-decision rule
+  preflight.py            `npm run preflight`
+  config.py · schemas.py  settings · request and response models
+  engines/
+    risk_engine.py        scanner: rules, scoring
+    py_scan.py            Python syntax-tree checks (taint from request data)
+    sca.py · advisory_db.py   dependency vulnerabilities: OSV.dev + bundled snapshot
+    code_quality.py       complexity, documentation, antipatterns, duplicates
+    ast_parser.py         the layered risk-flow graph of one file
+    blast_radius.py       service map and impact
+    rl_agent.py           Q-learning agent, its table, the training run
+    llm_agent.py          Claude agent, simulator, request-shape fallback
+    arbiter.py            settles a disagreement between the agents
+    deploy_window.py · rollback.py · debt_tracker.py · blame_intel.py
+    sarif_ingest.py       findings from another scanner's SARIF report
+    github.py · github_visualize.py   GitHub API, repository scan, import graph
+  data/scenarios.json     the five demo scenarios
+  tests/                  471 tests
+frontend/src/
+  pages/                  landing page · analyzer and its ten tabs
+  components/analyzer/    decision banner, flow graph, agents, debate, RL table, …
+  lib/                    API clients, types, examples, auth
+eval/                     evaluation kit (dataset, runner, labelling page, results)
+scripts/                  cross-platform launchers behind the npm commands
 ```
-
-## How the decision gets made
-
-```
-Code push
-  → Risk engine               (0–100 score + categorised findings)
-  → AST parser                (5-layer flow graph: attack · dead · deps · priv · data)
-  → Blast radius              (affected services, % sessions, recovery ETA)
-  → Blame intel               (author/repo/vuln history — adds weight)
-  → Parallel:
-       RL agent               (Q-learning over a rule-matrix prior, ~1 ms)
-       LLM agent              (Claude, structured JSON output — or simulator)
-  → Arbiter                   (conflict? run debate; produce transcript)
-  → Deployment window engine  (tight < 2h ▸ auto-fix/block; else ▸ canary)
-  → Final action              (BLOCK · ALERT · SUGGEST_FIX · AUTO_FIX · QUARANTINE · STAGED_DEPLOY · NEGOTIATE_WINDOW · PASS)
-  → Debt tracker              (update persistent score; over 70 ▸ human sign-off required)
-  → Rollback plan             (pre-armed, git-revert-ready)
-  → React dashboard
-```
-
-Every checkpoint is a JSON payload. Every decision is auditable end to end.
-
-## Deploying
-
-- **Vercel / Netlify for the frontend** — build with `npm run build`, publish
-  `frontend/dist`. Set `VITE_API_BASE` at build time if your backend lives on
-  a different origin, and use Vercel rewrites to proxy `/api/*`.
-- **Fly / Railway / Render for the backend** — add `ANTHROPIC_API_KEY` as a secret,
-  expose port 8000. The Dockerfile-less `npm run start` works fine on any
-  Python 3.10+ host.
-- **Single-container** — `npm run build && npm run start`. Uvicorn serves the
-  SPA and the API on the same port.
 
 ## Design
 
-The look is driven by the **Dheeran Design System** (`Dheeran Design
-System-handoff/` at the repo root — warm off-white canvas, one amber accent,
-Geist typography, pill buttons, soft 14 px cards, spring motion). All tokens
-live in `frontend/src/styles/tokens.css`. Dark mode is supported via
-`data-theme="dark"` (toggle in the top bar).
+The look follows the **Dheeran Design System**: warm off-white canvas, one
+amber accent, Geist typography, pill buttons, soft cards. Tokens live in
+`frontend/src/styles/tokens.css`; dark mode is the toggle in the top bar.
 
 ## License
 

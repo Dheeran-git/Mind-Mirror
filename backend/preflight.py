@@ -127,7 +127,7 @@ def check_config() -> None:
         say(OK, "GitHub sign-in: client id set")
     else:
         say(WARN, "No GITHUB_CLIENT_ID: GitHub sign-in is off",
-            "The Playground and the demo scenarios work without it. See DEPLOY.md to create the OAuth app.")
+            "The Playground and the demo scenarios work without it. README.md explains the one-time OAuth app setup.")
 
 
 def check_frontend() -> None:
