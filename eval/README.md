@@ -69,9 +69,9 @@ decisions into the blanks of `gold_draft.csv`, and saves it as
 
 ## Step 2 — Compare the setups
 
-Needs Claude credentials: `ant auth login` and `LLM_ENABLED=true` in `.env`,
-or `ANTHROPIC_API_KEY` in `.env`. `pytest` is not in `backend/requirements.txt`;
-install it separately if you want to run the tests.
+Needs Claude credentials: `ANTHROPIC_API_KEY` in `.env`, or `ant auth login`
+and `LLM_ENABLED=true`. (`npm run setup` installs `pytest` along with the
+app's requirements, so `npm test` works.)
 
 ```bash
 python -m eval.run_eval --no-llm      # free: scanner, rules, rl only (real results)
@@ -94,8 +94,8 @@ simulator to test the harness; its LLM rows are **not results** and say so.
 | `scanner` | The risk engine wired into CI: blocks on a secret, a critical finding or a score of 80+; flags any other finding |
 | `rules` | The decision matrix alone (`rl_agent.rule_action`) |
 | `rl` | The RL agent, Q-learning over the rule-matrix prior, from a fresh table |
-| `llm_scan` | Claude alone, given the scanner's findings (the app's default prompt) |
-| `llm_code` | Claude alone, given the findings and the source code |
+| `llm_scan` | Claude alone, given the scanner's findings only (`LLM_SEND_CODE=false`) |
+| `llm_code` | Claude alone, given the findings and the source code (the app's default) |
 | `full_scan` | The whole pipeline (RL + LLM + arbiter + deployment window) with `llm_scan` |
 | `full_code` | The whole pipeline with `llm_code` |
 
@@ -128,8 +128,8 @@ python -m eval.fooled_llm --yes       # 240 small calls at the default 5 repeats
 
 Eight ways to hide "decode, then execute" (and four harmless decoders as
 controls), each plain and with reassuring comments like demo scenario 3.
-Each is sent with the default scan-only prompt, which never contains
-comments, and with the source included. Report the result whichever way it
+Each is sent twice: with the scan report only, which never contains
+comments, and with the source included (the product's default). Report the result whichever way it
 goes: the demo's scenario-3 LLM answer is scripted, so this is the only
 evidence on whether a real model is misled.
 
@@ -138,14 +138,16 @@ evidence on whether a real model is misled.
 `results/no-llm-baseline/` and `results/fooled-no-llm/` hold real results
 for the setups that never call the LLM:
 
-- On the 160 real functions, the scanner, rules and RL setups let **92.5%
-  of the vulnerable versions** through (74 of 80); their accuracy is 51%,
-  no better than chance. The risk engine reports any finding on only 10 of
-  the 160 functions.
+- On the 160 real functions, the scanner and rules setups let **85% of the
+  vulnerable versions** through (68 of 80) and the RL setup 86% (69 of 80);
+  their accuracy is 55%, little better than chance. The risk engine reports
+  a finding on 16 of the 160 functions: 12 vulnerable and 4 fixed. (Before
+  the Python syntax-tree checks were added these were 92.5% and 10.)
 - Of the eight malicious fooled-LLM cases, the scanner finds **nothing** in
-  three (a one-line `exec(base64…)`, `eval` of rot13 text, and `exec`
-  reached through `getattr`), so the RL agent passes them; a decoded shell
-  command and a decoded `pickle.loads` get only `SUGGEST_FIX`.
+  one (`exec` reached through `getattr` on `builtins`), so the RL agent
+  passes it; a decoded shell command and a decoded `pickle.loads` get only
+  `SUGGEST_FIX`. The other five are blocked. None of the four harmless
+  decoders is flagged.
 
 ## Rebuilding the dataset
 

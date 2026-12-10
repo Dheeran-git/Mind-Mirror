@@ -5,6 +5,7 @@ import json
 import threading
 from datetime import datetime
 from pathlib import Path
+from .clock import utcnow
 
 _LOCK = threading.RLock()
 _THRESHOLD = 70
@@ -53,7 +54,7 @@ def read(path: Path) -> dict:
             "delta": 0,
             "requires_human": score >= _THRESHOLD,
             "threshold": _THRESHOLD,
-            "rolling_30d": data.get("history", [])[-30:],
+            "rolling_30d": [int(h.get("score", 0)) for h in data.get("history", [])[-30:]],
         }
 
 
@@ -67,7 +68,7 @@ def update(path: Path, action: str, was_fixed: bool = False) -> dict:
         hist = data.get("history", [])
         hist.append(
             {
-                "ts": datetime.utcnow().isoformat(),
+                "ts": utcnow().isoformat(),
                 "action": action,
                 "delta": delta,
                 "score": score,
@@ -90,9 +91,9 @@ def reset(path: Path, to: int = 28) -> dict:
         data = {
             "score": to,
             "history": [
-                {"ts": datetime.utcnow().isoformat(), "action": "RESET", "delta": 0, "score": to}
+                {"ts": utcnow().isoformat(), "action": "RESET", "delta": 0, "score": to}
             ],
-            "last_update": datetime.utcnow().isoformat(),
+            "last_update": utcnow().isoformat(),
         }
         _save(path, data)
         return read(path)

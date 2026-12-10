@@ -61,8 +61,21 @@ https://mindmirror-<random-suffix>.onrender.com
 ```
 
 - `/` — marketing landing
-- `/app` — live analyzer
-- `/api/health` — quick health probe
+- `/app` — live analyzer (opens on the Playground, which needs no sign-in)
+- `/api/health` — quick health probe. `"llm_enabled": true` means the key
+  was picked up; `"github_enabled": true` means GitHub sign-in is on.
+
+## Settings on Render
+
+`render.yaml` sets the model, effort and timeout. Two values are yours to
+add under **Dashboard → your service → Environment**:
+
+| Variable | What it does | If it is missing |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | The LLM agent is Claude | The built-in simulator answers, and says so |
+| `GITHUB_CLIENT_ID` | "Sign in with GitHub" and the repository tabs (see the README for the one-time OAuth app setup; the same Client ID works locally and on Render) | Playground and demo scenarios only |
+
+Saving a variable redeploys the service.
 
 ## Notes
 
@@ -71,6 +84,12 @@ https://mindmirror-<random-suffix>.onrender.com
   $7/mo Starter tier keeps it warm.
 - Every new commit on `main` re-deploys automatically (that's what
   `autoDeploy: true` in `render.yaml` does).
+- **State does not survive a redeploy or a restart.** The decision log,
+  risk debt, author history and the RL agent's table are files on the
+  container's disk; each fresh container starts from the seeded first-run
+  state.
+- The server only serves files from the built frontend. A request for
+  anything else (`/..%2f.env`, source files) gets the app page.
 - To rotate the API key: **Dashboard → your service → Environment → edit
   `ANTHROPIC_API_KEY`**. Render will redeploy.
 - To run it locally the same way it runs on Render:

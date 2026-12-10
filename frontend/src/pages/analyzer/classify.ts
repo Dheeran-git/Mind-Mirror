@@ -4,7 +4,7 @@
  * The backend (backend/engines/risk_engine.py) emits one of these categories
  * on every Finding.category:
  *   secret · injection · rce · deserialization · crypto · destructive ·
- *   config · dependency · auth
+ *   config · dependency · auth · iac · xss · path-traversal · ssrf
  *
  * We bucket them for dashboard roll-ups. Every tab that counts findings
  * imports from this file so numbers never drift between Overview, Security
@@ -31,6 +31,9 @@ export const SECURITY_CATEGORIES: ReadonlySet<string> = new Set([
   "destructive",
   "auth",
   "config",
+  "xss",
+  "path-traversal",
+  "ssrf",
 ]);
 
 /** Hard-coded credentials / tokens / keys. */
@@ -68,18 +71,27 @@ export function cweLabel(f: VizFinding): string {
   if (cat === "injection") {
     if (title.includes("sql")) return "CWE-89, OWASP-A03";
     if (title.includes("shell") || title.includes("command")) return "CWE-78, OWASP-A03";
+    if (title.includes("template")) return "CWE-1336, OWASP-A03";
+    if (title.includes("xml")) return "CWE-611, OWASP-A05";
     return "CWE-94, OWASP-A03";
   }
+  if (cat === "xss") return "CWE-79, OWASP-A03";
+  if (cat === "path-traversal") return "CWE-22, OWASP-A01";
+  if (cat === "ssrf") return "CWE-918, OWASP-A10";
   if (cat === "rce") return "CWE-94, OWASP-A03";
   if (cat === "deserialization") return "CWE-502, OWASP-A08";
   if (cat === "crypto") {
     if (title.includes("random")) return "CWE-330, OWASP-A02";
     if (title.includes("hash")) return "CWE-327, OWASP-A02";
+    if (title.includes("certificate") || title.includes("tls") || title.includes("verif"))
+      return "CWE-295, OWASP-A07";
     return "CWE-327, OWASP-A02";
   }
   if (cat === "destructive") return "CWE-20, OWASP-A04";
   if (cat === "auth") {
-    if (title.includes("redirect")) return "CWE-601, OWASP-A10";
+    if (title.includes("redirect")) return "CWE-601, OWASP-A01";
+    if (title.includes("jwt") || title.includes("token") || title.includes("signature"))
+      return "CWE-347, OWASP-A02";
     return "CWE-285, OWASP-A01";
   }
   if (cat === "config") {

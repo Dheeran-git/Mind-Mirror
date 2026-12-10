@@ -5,15 +5,13 @@ import ReactFlow, {
   BackgroundVariant,
   Controls,
   Handle,
-  MiniMap,
   Position,
-  useEdgesState,
   useNodesState,
   useReactFlow,
   ReactFlowProvider,
 } from "reactflow";
-import type { Edge, Node, NodeProps, ReactFlowInstance } from "reactflow";
-import { ExternalLink, FileCode2, Network, X } from "lucide-react";
+import type { Edge, Node, NodeProps } from "reactflow";
+import { ArrowDownLeft, ArrowUpRight, ExternalLink, Folder, Network, X } from "lucide-react";
 
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
@@ -60,15 +58,43 @@ function coerceSeverity(s: string | null | undefined): VizNode["severity"] {
 
 interface NodeData {
   label: string;
-  dir: string;
+  path: string;
   lang: string;
   loc: number;
-  riskScore: number;
   severity: VizNode["severity"];
   findings: number;
   exposedSecrets: boolean;
   onInspect: (id: string) => void;
 }
+
+interface FolderData {
+  label: string;
+  files: number;
+}
+
+// One tile per file, all the same size so folders line up as a grid.
+const TILE_W = 196;
+const TILE_H = 54;
+const TILE_GAP = 10;
+const FOLDER_COLS = 3;
+const FOLDER_PAD = 14;
+const FOLDER_HEAD = 46;
+const FOLDER_GAP = 28;
+const FOLDER_W = FOLDER_PAD * 2 + FOLDER_COLS * TILE_W + (FOLDER_COLS - 1) * TILE_GAP;
+
+// Both ends of an edge attach at the centre of a tile, so a line between two
+// files is straight and passes under the tiles rather than around them.
+const CENTRE_HANDLE = {
+  opacity: 0,
+  top: "50%",
+  left: "50%",
+  width: 1,
+  height: 1,
+  minWidth: 0,
+  minHeight: 0,
+  border: 0,
+  pointerEvents: "none",
+} as const;
 
 function FileNode({ data, id }: NodeProps<NodeData>) {
   const tone = SEVERITY_TO_TONE[data.severity];
@@ -76,43 +102,29 @@ function FileNode({ data, id }: NodeProps<NodeData>) {
   return (
     <div
       onClick={() => data.onInspect(id)}
+      title={data.path}
+      style={{ width: TILE_W, height: TILE_H }}
       className={cx(
-        "rounded-lg border px-3 py-2 text-left cursor-pointer min-w-[170px] max-w-[220px] shadow-sm transition-all duration-base ease-out-dds hover:shadow-md hover:-translate-y-px",
+        "rounded-md border px-2.5 py-1.5 text-left cursor-pointer shadow-sm transition-shadow duration-base ease-out-dds hover:shadow-md overflow-hidden",
         t.bg,
         t.ink,
         t.border
       )}
     >
-      <Handle type="target" position={Position.Top} isConnectable={false} style={{ opacity: 0 }} />
-      <div className="flex items-center gap-1.5 mb-1">
-        <span className={cx("w-1.5 h-1.5 rounded-pill", t.dot)} />
-        <span className="text-[10px] uppercase tracking-wider font-medium opacity-70">
-          {SEVERITY_LABEL[data.severity]}
-        </span>
+      <Handle type="target" position={Position.Top} isConnectable={false} style={CENTRE_HANDLE} />
+      <div className="flex items-center gap-1.5">
+        <span className={cx("w-1.5 h-1.5 rounded-pill shrink-0", t.dot)} />
+        <div className="text-[12px] font-semibold text-ink-1 leading-tight truncate">{data.label}</div>
         {data.exposedSecrets && (
-          <span className="ml-auto text-[9px] uppercase tracking-wider font-semibold bg-danger text-ink-inv rounded-pill px-1.5 py-[1px]">
+          <span className="ml-auto shrink-0 text-[9px] uppercase tracking-wider font-semibold bg-danger text-ink-inv rounded-pill px-1.5 py-[1px]">
             Secret
           </span>
         )}
       </div>
-      <div className="flex items-center gap-1.5">
-        <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
-        <div
-          className="text-[12px] font-semibold text-ink-1 leading-tight truncate"
-          title={data.label}
-        >
-          {data.label}
-        </div>
-      </div>
-      <div className="text-[10px] text-ink-3 truncate mt-0.5 font-mono" title={data.dir}>
-        {data.dir || "./"}
-      </div>
-      <div className="flex items-center gap-2 mt-1.5 text-[10px] text-ink-3 tabular">
+      <div className="flex items-center gap-1.5 mt-1 text-[10px] text-ink-3 tabular whitespace-nowrap">
         <span className="font-mono">{data.lang}</span>
         <span>·</span>
-        <span>
-          {data.loc} LOC
-        </span>
+        <span>{data.loc} LOC</span>
         {data.findings > 0 && (
           <>
             <span>·</span>
@@ -122,33 +134,57 @@ function FileNode({ data, id }: NodeProps<NodeData>) {
           </>
         )}
       </div>
-      <Handle type="source" position={Position.Bottom} isConnectable={false} style={{ opacity: 0 }} />
+      <Handle type="source" position={Position.Bottom} isConnectable={false} style={CENTRE_HANDLE} />
     </div>
   );
 }
 
-const nodeTypes = { file: FileNode };
+/** The box behind the files of one folder, with the folder's path as its title. */
+function FolderNode({ data }: NodeProps<FolderData>) {
+  return (
+    <div className="w-full h-full rounded-xl border border-border bg-surface-2/70 pointer-events-none">
+      <div className="flex items-center gap-2 px-3.5 h-[44px] text-ink-2">
+        <Folder className="w-[18px] h-[18px] shrink-0 text-ink-3" strokeWidth={1.75} />
+        <span className="text-[17px] font-semibold font-mono truncate" title={data.label}>
+          {data.label}
+        </span>
+        <span className="ml-auto shrink-0 text-[13px] text-ink-3 tabular">
+          {data.files} file{data.files === 1 ? "" : "s"}
+        </span>
+      </div>
+    </div>
+  );
+}
 
-function layoutNodes(viz: RepoVisualization): Record<string, { x: number; y: number }> {
-  // Columnar layout grouped by directory, sorted by severity (worst first).
+const nodeTypes = { file: FileNode, folder: FolderNode };
+
+interface Layout {
+  files: Record<string, { x: number; y: number }>;
+  folders: { id: string; label: string; files: number; x: number; y: number; height: number }[];
+}
+
+/**
+ * Files grouped by folder, folders in path order, laid out like a newspaper:
+ * columns of equal width filled top to bottom. The number of columns is chosen
+ * so the whole map has roughly the shape of the canvas it is shown in.
+ */
+function layoutNodes(viz: RepoVisualization): Layout {
   const byDir: Record<string, VizNode[]> = {};
-  for (const n of viz.nodes) {
-    const key = n.dir || "<root>";
-    (byDir[key] ||= []).push(n);
-  }
-  const dirKeys = Object.keys(byDir).sort((a, b) => {
-    const severityOf = (k: string) =>
-      Math.max(0, ...byDir[k].map((n) => SEVERITY_RANK[n.severity] ?? 0));
-    const da = severityOf(a);
-    const db = severityOf(b);
-    if (db !== da) return db - da;
-    return a.localeCompare(b);
-  });
+  for (const n of viz.nodes) (byDir[n.dir || ""] ||= []).push(n);
+  const dirs = Object.keys(byDir).sort((a, b) => a.localeCompare(b));
 
-  const xGap = 260;
-  const yGap = 96;
-  const positions: Record<string, { x: number; y: number }> = {};
-  dirKeys.forEach((dir, col) => {
+  const heightOf = (count: number) => {
+    const rows = Math.ceil(count / FOLDER_COLS);
+    return FOLDER_HEAD + rows * TILE_H + (rows - 1) * TILE_GAP + FOLDER_PAD;
+  };
+  const total = dirs.reduce((sum, d) => sum + heightOf(byDir[d].length) + FOLDER_GAP, 0);
+  const columns = Math.max(1, Math.min(8, Math.round(Math.sqrt((1.9 * total) / (FOLDER_W + FOLDER_GAP)))));
+  const target = total / columns;
+
+  const layout: Layout = { files: {}, folders: [] };
+  let col = 0;
+  let y = 0;
+  for (const dir of dirs) {
     const files = byDir[dir]
       .slice()
       .sort(
@@ -156,33 +192,45 @@ function layoutNodes(viz: RepoVisualization): Record<string, { x: number; y: num
           (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0) ||
           a.name.localeCompare(b.name)
       );
-    files.forEach((f, row) => {
-      positions[f.id] = { x: col * xGap + 40, y: row * yGap + 60 };
+    const height = heightOf(files.length);
+    if (y > 0 && col < columns - 1 && y + height > target * 1.15) {
+      col += 1;
+      y = 0;
+    }
+    const x = col * (FOLDER_W + FOLDER_GAP);
+    layout.folders.push({ id: `folder:${dir}`, label: dir || "(repository root)", files: files.length, x, y, height });
+    files.forEach((f, i) => {
+      layout.files[f.id] = {
+        x: x + FOLDER_PAD + (i % FOLDER_COLS) * (TILE_W + TILE_GAP),
+        y: y + FOLDER_HEAD + Math.floor(i / FOLDER_COLS) * (TILE_H + TILE_GAP),
+      };
     });
-  });
-  return positions;
+    y += height + FOLDER_GAP;
+  }
+  return layout;
 }
 
-/** Edge colour reflects the worst endpoint. A critical source tainting a
- *  downstream importer should stand out even when the target is clean. */
-function edgeStyle(sourceSev: VizNode["severity"], targetSev: VizNode["severity"]) {
+// Above this many import edges the map opens showing only the edges that touch
+// a risky file; drawing all of them at once hides the files under the lines.
+const ALL_EDGES_LIMIT = 60;
+
+const EDGE_IMPORTS = "#2c6ed0";      // from the hovered file to what it imports
+const EDGE_IMPORTED_BY = "#f67e0e";  // from a file that imports the hovered one
+
+/** A risky endpoint colours the edge: red for critical, amber for high. */
+function riskEdgeStyle(sourceSev: VizNode["severity"], targetSev: VizNode["severity"]) {
   const worst = Math.max(SEVERITY_RANK[sourceSev] ?? 0, SEVERITY_RANK[targetSev] ?? 0);
-  if (worst >= SEVERITY_RANK.critical) {
-    return { stroke: "#d0342c", strokeWidth: 1.6, opacity: 0.9, dashed: true };
-  }
-  if (worst >= SEVERITY_RANK.high) {
-    return { stroke: "#d4a017", strokeWidth: 1.4, opacity: 0.85, dashed: true };
-  }
-  if (worst >= SEVERITY_RANK.medium) {
-    return { stroke: "#f67e0e", strokeWidth: 1.2, opacity: 0.75, dashed: false };
-  }
-  return { stroke: "var(--dds-border-strong)", strokeWidth: 1.1, opacity: 0.5, dashed: false };
+  if (worst >= SEVERITY_RANK.critical) return { stroke: "#d0342c", strokeWidth: 1.6, opacity: 0.9 };
+  if (worst >= SEVERITY_RANK.high) return { stroke: "#d4a017", strokeWidth: 1.4, opacity: 0.85 };
+  return null;
 }
 
 function VisualizerInner({ viz }: { viz: RepoVisualization }) {
   const rf = useReactFlow();
   const [inspected, setInspected] = useState<string | null>(null);
   const inspectedCb = useCallback((id: string) => setInspected(id), []);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(viz.edges.length <= ALL_EDGES_LIMIT);
 
   const nodeById = useMemo(() => {
     const m: Record<string, VizNode> = {};
@@ -190,73 +238,150 @@ function VisualizerInner({ viz }: { viz: RepoVisualization }) {
     return m;
   }, [viz]);
 
-  const positions = useMemo(() => layoutNodes(viz), [viz]);
+  const layout = useMemo(() => layoutNodes(viz), [viz]);
 
-  const nodeData = useMemo<Node<NodeData>[]>(
-    () =>
-      viz.nodes.map((n) => ({
-        id: n.id,
-        type: "file",
-        position: positions[n.id] ?? { x: 40, y: 40 },
-        draggable: true,
-        data: {
-          label: n.name,
-          dir: n.dir,
-          lang: n.lang,
-          loc: n.loc,
-          riskScore: n.risk_score,
-          severity: coerceSeverity(n.severity),
-          findings: n.findings.length,
-          exposedSecrets: n.exposed_secrets,
-          onInspect: inspectedCb,
-        },
-      })),
-    [viz, positions, inspectedCb]
+  // While a file is under the pointer: the class each other tile gets.
+  const relation = useMemo(() => {
+    const m: Record<string, string> = {};
+    if (!hovered) return m;
+    for (const e of viz.edges) {
+      if (e.source === hovered) m[e.target] = "mm-imports";
+      else if (e.target === hovered && !m[e.source]) m[e.source] = "mm-imported-by";
+    }
+    m[hovered] = "mm-self";
+    return m;
+  }, [viz, hovered]);
+
+  const nodeData = useMemo<Node<NodeData | FolderData>[]>(
+    () => [
+      ...layout.folders.map(
+        (f): Node<FolderData> => ({
+          id: f.id,
+          type: "folder",
+          position: { x: f.x, y: f.y },
+          style: { width: FOLDER_W, height: f.height },
+          data: { label: f.label, files: f.files },
+          draggable: false,
+          selectable: false,
+          focusable: false,
+          zIndex: -1,
+        })
+      ),
+      ...viz.nodes.map(
+        (n): Node<NodeData> => ({
+          id: n.id,
+          type: "file",
+          position: layout.files[n.id] ?? { x: 0, y: 0 },
+          draggable: false,
+          data: {
+            label: n.name,
+            path: n.path,
+            lang: n.lang,
+            loc: n.loc,
+            severity: coerceSeverity(n.severity),
+            findings: n.findings.length,
+            exposedSecrets: n.exposed_secrets,
+            onInspect: inspectedCb,
+          },
+        })
+      ),
+    ],
+    [viz, layout, inspectedCb]
   );
 
-  const edgeData = useMemo<Edge[]>(
+  const riskEdgeCount = useMemo(
     () =>
-      viz.edges.map((e) => {
-        const srcSev = coerceSeverity(nodeById[e.source]?.severity);
-        const tgtSev = coerceSeverity(nodeById[e.target]?.severity);
-        const s = edgeStyle(srcSev, tgtSev);
-        return {
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          animated: s.dashed,
-          style: {
-            stroke: s.stroke,
-            strokeWidth: s.strokeWidth,
-            opacity: s.opacity,
-            strokeDasharray: s.dashed ? "6 4" : undefined,
-          },
-        };
-      }),
+      viz.edges.filter((e) =>
+        riskEdgeStyle(
+          coerceSeverity(nodeById[e.source]?.severity),
+          coerceSeverity(nodeById[e.target]?.severity)
+        )
+      ).length,
     [viz, nodeById]
   );
 
+  // Which edges are drawn: those of the file under the pointer, those that
+  // touch a risky file, and the rest only when asked for.
+  const edges = useMemo<Edge[]>(() => {
+    const out: Edge[] = [];
+    for (const e of viz.edges) {
+      const risk = riskEdgeStyle(
+        coerceSeverity(nodeById[e.source]?.severity),
+        coerceSeverity(nodeById[e.target]?.severity)
+      );
+      const mine = hovered !== null && (e.source === hovered || e.target === hovered);
+      if (!mine && !risk && !showAll) continue;
+      let style: { stroke: string; strokeWidth: number; opacity: number; strokeDasharray?: string };
+      if (mine) {
+        style = { stroke: e.source === hovered ? EDGE_IMPORTS : EDGE_IMPORTED_BY, strokeWidth: 2, opacity: 1 };
+      } else if (risk) {
+        style = { ...risk, strokeDasharray: "6 4", opacity: hovered ? 0.2 : risk.opacity };
+      } else {
+        style = { stroke: "var(--dds-border-strong)", strokeWidth: 1, opacity: hovered ? 0.12 : 0.45 };
+      }
+      out.push({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        type: "straight",
+        animated: !mine && Boolean(risk) && !hovered,
+        interactionWidth: 0,
+        focusable: false,
+        style,
+      });
+    }
+    return out;
+  }, [viz, nodeById, hovered, showAll]);
+
   const [nodes, setNodes, onNodesChange] = useNodesState(nodeData);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(edgeData);
 
   // Re-sync whenever viz changes AND refit the viewport so the user lands
   // on the new architecture centred, not zoomed into the last repo.
   const lastShaRef = useRef<string | null>(null);
   useEffect(() => {
     setNodes(nodeData);
-    setEdges(edgeData);
     if (lastShaRef.current !== viz.sha) {
       lastShaRef.current = viz.sha;
+      setHovered(null);
+      setShowAll(viz.edges.length <= ALL_EDGES_LIMIT);
       // Let React paint, then fit — fitView before paint is a no-op.
       requestAnimationFrame(() => {
         try {
-          rf.fitView({ padding: 0.18, duration: 320 });
+          rf.fitView({ padding: 0.06, duration: 320 });
         } catch {
           /* ReactFlow not ready yet — harmless */
         }
       });
     }
-  }, [nodeData, edgeData, setNodes, setEdges, rf, viz.sha]);
+  }, [nodeData, setNodes, rf, viz.sha, viz.edges.length]);
+
+  // Mark the tiles connected to the hovered file. The node objects are kept
+  // and only their class changes: handing ReactFlow fresh objects would drop
+  // the sizes it measured and hide every tile for a frame, which ends the
+  // hover that caused it.
+  useEffect(() => {
+    setNodes((current) =>
+      current.map((n) => {
+        if (n.type !== "file") return n;
+        const className = hovered ? relation[n.id] ?? "mm-dim" : undefined;
+        return n.className === className ? n : { ...n, className };
+      })
+    );
+  }, [hovered, relation, setNodes]);
+
+  // What the open file imports, and what imports it.
+  const neighbours = useMemo(() => {
+    const imports: VizNode[] = [];
+    const importedBy: VizNode[] = [];
+    if (inspected) {
+      for (const e of viz.edges) {
+        if (e.source === inspected && nodeById[e.target]) imports.push(nodeById[e.target]);
+        if (e.target === inspected && nodeById[e.source]) importedBy.push(nodeById[e.source]);
+      }
+    }
+    const byPath = (a: VizNode, b: VizNode) => a.path.localeCompare(b.path);
+    return { imports: imports.sort(byPath), importedBy: importedBy.sort(byPath) };
+  }, [viz, nodeById, inspected]);
 
   const onClose = useCallback(() => setInspected(null), []);
   const inspectedNode = inspected ? nodeById[inspected] : null;
@@ -284,34 +409,65 @@ function VisualizerInner({ viz }: { viz: RepoVisualization }) {
           }
         />
         <CardBody className="pt-1">
-          <div className="text-[12px] text-ink-3 mb-3 leading-[1.55]">
-            Every node is a code file in this repo, coloured by its risk severity.
-            Edges are real import relations resolved against the scanned file set — red/amber
-            when they touch a high-risk file. Click any node for its findings and fix hints.
-            {viz.edges.length === 0 && viz.nodes.length > 0 && (
-              <span className="block mt-1 text-ink-4">
-                No import edges were resolved for this file set — either the repo uses
-                cross-file patterns the heuristic doesn't recognise or the imports resolve
-                outside the scanned window.
-              </span>
+          <div className="flex items-start gap-3 flex-wrap mb-3">
+            <div className="text-[12px] text-ink-3 leading-[1.55] flex-1 min-w-[280px]">
+              Files are grouped by folder and coloured by risk. Point at a file to trace it:{" "}
+              <span className="font-medium" style={{ color: EDGE_IMPORTS }}>blue</span> lines go to what it
+              imports, <span className="font-medium" style={{ color: EDGE_IMPORTED_BY }}>orange</span> lines
+              come from what imports it. Dashed red and amber lines touch a critical or high-risk file.
+              Click a file for its findings.
+              {viz.edges.length === 0 && viz.nodes.length > 0 && (
+                <span className="block mt-1 text-ink-4">
+                  No import edges were resolved for this file set — either the repo uses
+                  cross-file patterns the heuristic doesn't recognise or the imports resolve
+                  outside the scanned window.
+                </span>
+              )}
+            </div>
+            {viz.edges.length > 0 && (
+              <div className="flex items-center gap-1 rounded-pill border border-border bg-surface-2 p-0.5 text-[12px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAll(false)}
+                  aria-pressed={!showAll}
+                  className={cx(
+                    "px-2.5 py-1 rounded-pill transition-colors",
+                    !showAll ? "bg-surface text-ink-1 shadow-sm font-medium" : "text-ink-3 hover:text-ink-1"
+                  )}
+                >
+                  Risk edges · {riskEdgeCount}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAll(true)}
+                  aria-pressed={showAll}
+                  className={cx(
+                    "px-2.5 py-1 rounded-pill transition-colors",
+                    showAll ? "bg-surface text-ink-1 shadow-sm font-medium" : "text-ink-3 hover:text-ink-1"
+                  )}
+                >
+                  All imports · {viz.edges.length}
+                </button>
+              </div>
             )}
           </div>
-          <div className="h-[560px] rounded-lg border border-border bg-canvas overflow-hidden">
+          <div className="h-[640px] rounded-lg border border-border bg-canvas overflow-hidden">
             <ReactFlow
               nodes={nodes}
               edges={edges}
               nodeTypes={nodeTypes}
               onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
+              onNodeMouseEnter={(_, node) => node.type === "file" && setHovered(node.id)}
+              onNodeMouseLeave={() => setHovered(null)}
+              edgesFocusable={false}
+              className="mm-repo-map"
+              nodesDraggable={false}
+              nodesConnectable={false}
               fitView
-              fitViewOptions={{ padding: 0.18 }}
+              fitViewOptions={{ padding: 0.06 }}
               proOptions={{ hideAttribution: true }}
-              minZoom={0.3}
+              minZoom={0.1}
               maxZoom={1.6}
-              onInit={(instance: ReactFlowInstance) => {
-                // keep a stable reference available even before effects run
-                void instance;
-              }}
             >
               <Background
                 variant={BackgroundVariant.Dots}
@@ -320,28 +476,6 @@ function VisualizerInner({ viz }: { viz: RepoVisualization }) {
                 color="var(--dds-border)"
               />
               <Controls showInteractive={false} />
-              <MiniMap
-                pannable
-                zoomable
-                maskColor="rgba(20,18,12,0.06)"
-                style={{
-                  background: "var(--dds-surface)",
-                  border: "1px solid var(--dds-border)",
-                  borderRadius: 8,
-                }}
-                nodeColor={(n) => {
-                  const data = n.data as NodeData | undefined;
-                  const tone = SEVERITY_TO_TONE[coerceSeverity(data?.severity)];
-                  return {
-                    success: "#0f9d58",
-                    amber: "#f67e0e",
-                    warning: "#d4a017",
-                    danger: "#d0342c",
-                    info: "#2c6ed0",
-                    neutral: "#a9a191",
-                  }[tone];
-                }}
-              />
             </ReactFlow>
           </div>
         </CardBody>
@@ -456,6 +590,47 @@ function VisualizerInner({ viz }: { viz: RepoVisualization }) {
                 ) : (
                   <div className="text-[13px] text-ink-3">
                     No known patterns matched. Nothing to fix here.
+                  </div>
+                )}
+
+                {(neighbours.imports.length > 0 || neighbours.importedBy.length > 0) && (
+                  <div className="grid grid-cols-1 gap-3">
+                    {(
+                      [
+                        ["Imports", neighbours.imports, ArrowUpRight, EDGE_IMPORTS],
+                        ["Imported by", neighbours.importedBy, ArrowDownLeft, EDGE_IMPORTED_BY],
+                      ] as const
+                    ).map(([title, list, Icon, colour]) =>
+                      list.length === 0 ? null : (
+                        <div key={title}>
+                          <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-ink-3 font-medium mb-1.5">
+                            <Icon className="w-3.5 h-3.5" strokeWidth={2} style={{ color: colour }} />
+                            {title} ({list.length})
+                          </div>
+                          <ul className="flex flex-col gap-1">
+                            {list.map((n) => (
+                              <li key={n.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => setInspected(n.id)}
+                                  className="w-full flex items-center gap-2 rounded-md border border-border bg-surface-2 hover:bg-surface-3 px-2.5 py-1.5 text-left transition-colors"
+                                >
+                                  <span
+                                    className={cx(
+                                      "w-1.5 h-1.5 rounded-pill shrink-0",
+                                      toneClasses[SEVERITY_TO_TONE[coerceSeverity(n.severity)]].dot
+                                    )}
+                                  />
+                                  <span className="text-[12px] font-mono text-ink-2 truncate" title={n.path}>
+                                    {n.path}
+                                  </span>
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )
+                    )}
                   </div>
                 )}
 

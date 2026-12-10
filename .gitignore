@@ -27,3 +27,6 @@ backend/data/*.json
 
 # evaluation: downloaded dataset files
 eval/.cache/
+
+# worktrees used by coding agents
+.claude/worktrees/

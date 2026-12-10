@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .source_text import normalize_source
+
 # Service dependency graph — see spec section 8.
 SERVICES: dict[str, dict] = {
     "auth_service":          {"sessions": 100, "recovery": 15, "depends_on": ["db_service"],       "data": ["Credentials", "PII"]},
@@ -57,7 +59,7 @@ def _downstream(services: list[str]) -> list[str]:
 
 
 def calculate(code: str, exposed_secrets: bool, severity: str) -> dict:
-    affected = _match_services(code)
+    affected = _match_services(normalize_source(code))
 
     # If no service matched but there's risk, assume user_service
     if not affected and severity in {"high", "critical"}:

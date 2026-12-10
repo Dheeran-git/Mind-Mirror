@@ -1,46 +1,19 @@
 #!/usr/bin/env node
-// Production launcher — runs uvicorn without --reload, binding 0.0.0.0 so
-// the process is reachable from the local network. Picks the venv python
-// with the correct path separator for the host OS.
-import { spawn } from "node:child_process";
+// Production launcher: one uvicorn process, no reload, serving the API and the
+// built frontend (frontend/dist, made by `npm run build`) on one port. Binds
+// 0.0.0.0 so other machines on the network can open it too.
 import { existsSync } from "node:fs";
-import { platform } from "node:os";
 import { resolve } from "node:path";
-
-const root = resolve(import.meta.dirname, "..");
-const isWin = platform() === "win32";
-const candidates = isWin
-  ? [".venv\\Scripts\\python.exe", ".venv/Scripts/python.exe"]
-  : [".venv/bin/python", ".venv/bin/python3"];
-
-let python = null;
-for (const c of candidates) {
-  const abs = resolve(root, c);
-  if (existsSync(abs)) {
-    python = abs;
-    break;
-  }
-}
-
-if (!python) {
-  console.error(
-    "\n[mindmirror] No virtualenv found at .venv/. Run `npm run setup` first.\n"
-  );
-  process.exit(1);
-}
+import { root, runPython } from "./_common.mjs";
 
 const port = process.env.PORT || "8000";
-const args = [
-  "-m",
-  "uvicorn",
-  "backend.main:app",
-  "--host",
-  "0.0.0.0",
-  "--port",
-  port,
-];
+if (!existsSync(resolve(root, "frontend", "dist", "index.html"))) {
+  console.warn(
+    "\n[mindmirror] No frontend build found, so only the API will answer.\n" +
+    "             Run `npm run build` first, then `npm run start` again.\n"
+  );
+} else {
+  console.log(`\n[mindmirror] Open http://localhost:${port}\n`);
+}
 
-const proc = spawn(python, args, { cwd: root, stdio: "inherit", shell: false });
-proc.on("exit", (code) => process.exit(code ?? 0));
-process.on("SIGINT", () => proc.kill("SIGINT"));
-process.on("SIGTERM", () => proc.kill("SIGTERM"));
+runPython(["-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", port]);

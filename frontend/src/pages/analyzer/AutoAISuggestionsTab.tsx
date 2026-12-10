@@ -95,10 +95,26 @@ function coerceSeverity(s: string): AIIssue["severity"] {
   return "low";
 }
 
-/** Slugify a finding's category to a short issue code (e.g. MM-SEC-CRYPTO). */
+const ISSUE_CODES: Record<string, string> = {
+  secret: "SECRET",
+  injection: "INJECT",
+  rce: "RCE",
+  deserialization: "DESER",
+  crypto: "CRYPTO",
+  destructive: "DESTRUCT",
+  config: "CONFIG",
+  dependency: "DEP",
+  auth: "AUTH",
+  iac: "IAC",
+  xss: "XSS",
+  "path-traversal": "PATH",
+  ssrf: "SSRF",
+};
+
+/** A short, whole-word issue code for a finding's category (e.g. MM-CRYPTO). */
 function issueCode(f: VizFinding): string {
-  const cat = (f.category || "issue").toUpperCase();
-  return `MM-${cat.slice(0, 8)}`;
+  const cat = (f.category || "issue").toLowerCase();
+  return `MM-${ISSUE_CODES[cat] ?? cat.toUpperCase().slice(0, 8)}`;
 }
 
 /** Comment syntax for the language. Returns either a line-prefix
@@ -327,7 +343,7 @@ function depBump(evidence: string): ProposedFix | null {
   if (!target) return null;
 
   // Preserve the surrounding shape of the line:
-  //  - `requests==2.30.0`         → `requests>=2.32.0`
+  //  - an exact pin (`name==old`)  → `name>=fixed`
   //  - `"lodash": "^4.17.0"`      → `"lodash": ">=4.17.21"`
   //  - `lodash >= 4.17`           → `lodash >= 4.17.21`
   let replacement: string;

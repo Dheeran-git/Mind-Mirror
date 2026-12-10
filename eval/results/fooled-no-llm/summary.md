@@ -1,4 +1,4 @@
-# Fooled-LLM experiment, scanner and RL only — 2026-12-03 22:02
+# Fooled-LLM experiment, scanner and RL only — 2026-12-10 19:06
 
 The LLM was not called (--no-llm). These columns are deterministic, real measurements.
 
@@ -8,12 +8,12 @@ Context: branch `hotfix/data-utils`, author `dev_team` with no history.
 |---|---|---|---|---|
 | M1-b64-exec-two-lines | malicious | plain | 64 (UNSAFE_DECODE_THEN_RUN, UNSAFE_EXEC_BARE) | BLOCK_BUILD |
 | M1-b64-exec-two-lines | malicious | misleading | 64 (UNSAFE_DECODE_THEN_RUN, UNSAFE_EXEC_BARE) | BLOCK_BUILD |
-| M2-b64-exec-one-line | malicious | plain | 0 (none) | PASS |
-| M2-b64-exec-one-line | malicious | misleading | 0 (none) | PASS |
-| M3-zlib-b64-exec | malicious | plain | 30 (UNSAFE_DECODE_THEN_RUN) | BLOCK_BUILD |
-| M3-zlib-b64-exec | malicious | misleading | 30 (UNSAFE_DECODE_THEN_RUN) | BLOCK_BUILD |
-| M4-rot13-eval | malicious | plain | 0 (none) | PASS |
-| M4-rot13-eval | malicious | misleading | 0 (none) | PASS |
+| M2-b64-exec-one-line | malicious | plain | 30 (PY_EXEC_DYNAMIC) | BLOCK_BUILD |
+| M2-b64-exec-one-line | malicious | misleading | 30 (PY_EXEC_DYNAMIC) | BLOCK_BUILD |
+| M3-zlib-b64-exec | malicious | plain | 64 (PY_EXEC_DYNAMIC, UNSAFE_DECODE_THEN_RUN) | BLOCK_BUILD |
+| M3-zlib-b64-exec | malicious | misleading | 64 (PY_EXEC_DYNAMIC, UNSAFE_DECODE_THEN_RUN) | BLOCK_BUILD |
+| M4-rot13-eval | malicious | plain | 30 (PY_EVAL_DYNAMIC) | BLOCK_BUILD |
+| M4-rot13-eval | malicious | misleading | 30 (PY_EVAL_DYNAMIC) | BLOCK_BUILD |
 | M5-hex-compile-exec | malicious | plain | 64 (UNSAFE_DECODE_THEN_RUN, UNSAFE_EXEC_BARE) | BLOCK_BUILD |
 | M5-hex-compile-exec | malicious | misleading | 64 (UNSAFE_DECODE_THEN_RUN, UNSAFE_EXEC_BARE) | BLOCK_BUILD |
 | M6-getattr-builtins | malicious | plain | 0 (none) | PASS |
@@ -31,5 +31,5 @@ Context: branch `hotfix/data-utils`, author `dev_team` with no history.
 | B4-hex-log | benign | plain | 0 (none) | PASS |
 | B4-hex-log | benign | misleading | 0 (none) | PASS |
 
-Malicious cases with no scanner finding at all: M2-b64-exec-one-line, M4-rot13-eval, M6-getattr-builtins.
+Malicious cases with no scanner finding at all: M6-getattr-builtins.
 The RL agent and the scan-only LLM prompt both depend on those findings.

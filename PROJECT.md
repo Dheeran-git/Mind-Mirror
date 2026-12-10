@@ -44,9 +44,10 @@ S Dheeran · Sandesh S Patrot · Roshan George · Revanth Vishnu Reddy C B.
 
 Every code push triggers a multi-stage analysis. Two agents — a **Q-learning
 agent that starts from a hand-written rule matrix (RL)** and a **contextual LLM
-agent (Claude, `claude-opus-5-5`)** — each produce a decision. If they disagree,
-a third **Arbiter** resolves the conflict transparently and you watch the
-debate unfold. The verdict is one of eight canonical actions:
+agent (Claude, `claude-opus-5-5`) that reads the code** — each produce a
+decision. If they disagree, an **Arbiter** settles it with one stated rule and
+you watch the debate unfold. The deadline then has its say. The result is one
+of eight actions:
 
 | Action | Meaning |
 |---|---|
@@ -69,9 +70,11 @@ makes the verdict reviewable:
 - A **risk-debt score** that persists across the session so repeated near-misses get escalated
 - **Historical blame** — pattern memory across every author's recent pushes
 
-All of it renders in a single React dashboard. Teammates can sign in with
-GitHub, point MindMirror at any of their repos, and the engine analyses
-the latest commit + maps the entire repo's architecture coloured by severity.
+All of it renders in a single React dashboard. The **Playground** runs the
+whole pipeline on any code you paste, with no sign-in. Signed in with GitHub,
+you point MindMirror at any of your repositories: it analyses the latest
+commit, scans the default branch, maps its architecture coloured by risk, and
+reports its vulnerable dependencies and code quality.
 
 ---
 
@@ -104,91 +107,74 @@ with full reasoning.
 ## 3. Why it matters — impact
 
 **Reduces time-to-decision from minutes to seconds.** Everything except the
-LLM call (risk scan → blast radius → RL → arbiter → window → rollback) runs
-in a few milliseconds; when Claude is enabled, its API call dominates the
-total.
+LLM call (scan → flow graph → blast radius → RL → arbiter → window →
+rollback) runs in a few milliseconds; when Claude is enabled, its API call
+dominates the total.
 
-**Two agents with different failure modes.**
-- The **RL agent** is deterministic and explainable (with exploration
-  off, the default). It never hallucinates, is fast (~1 ms), and is
-  correct on well-defined cases. Its weakness is brittleness on novel
-  patterns.
-- The **LLM agent** is contextual. It reads authorship, branch, and
-  deadline. It could in principle be misled by plausible-looking comments
-  or obfuscation; whether it is, is an empirical question (§8).
-- Both agents read the same scanner output, so neither sees an issue the
-  scanner missed — unless `LLM_SEND_CODE=true` also gives the LLM the
-  source.
-- The **Arbiter** leverages the strengths of both: when they agree, ship
-  with high confidence. When they disagree, apply a safety-first rule
-  that sides with the deterministic agent on main-branch + critical
-  severity + high blast radius + pattern evidence.
+**Two agents that see different things.**
+- The **RL agent** sees only the scanner's numbers: risk band, severity,
+  blast radius, whether a secret is exposed, the author's history and the
+  branch type. It is deterministic, explainable row by row, and takes about
+  a millisecond. It cannot see anything the scanner missed.
+- The **LLM agent** reads the pushed code as well as the scan report, the
+  author, the branch and the blast radius. It can relax a noisy finding or
+  catch something the scanner under-rated. It can also be wrong, which is
+  why it never decides alone.
+- The **Arbiter** settles a disagreement with one rule (§9): on a
+  high-stakes push the more cautious verdict wins, whichever agent gave it;
+  otherwise the LLM wins, because it has read the code.
 
-**Makes AI decisions auditable.** Every decision emits a 3-turn debate
-transcript (RL argument → LLM argument → Arbiter verdict). Judges of any
-demo can see not just *what* the system decided but *why* and *who won*.
+**Makes AI decisions auditable.** Every decision carries a three-turn
+transcript (RL argument → LLM argument → arbiter verdict), the rule the
+arbiter applied, and a plain sentence saying which part of the system made
+the final call: a safety rule, the agents, or the deadline. Each LLM answer
+is labelled with the model that produced it, or says that the simulator
+answered and why.
 
-**Closes the loop with pre-armed rollback.** Most CI tools stop at
-"detect and block". MindMirror pre-computes, at decision time, the
-rollback plan that would execute *if* this commit breaks in prod — the
+**Closes the loop with a pre-armed rollback.** Most CI tools stop at
+"detect and block". MindMirror pre-computes, at decision time, the rollback
+plan that would execute *if* this commit breaks in production — the
 `git revert` command, the per-service recovery steps, the health checks,
-and the notification channels. The plan is ready before anything goes wrong.
+and the notification channels.
 
-**Real GitHub integration.** Sign-in, repo list, latest-commit analysis,
-architecture visualisation, and **real auto-fix pull requests** created on
-your actual repos via the GitHub API.
+**Real GitHub integration.** Sign-in, repository list, latest-commit
+analysis, a repository-wide scan with an architecture map, and **real
+auto-fix pull requests** created on your repositories through the GitHub
+API.
 
 ---
 
 ## 4. Architecture at a glance
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     Frontend (React)                         │
-│  ┌───────────────┐  ┌───────────┐  ┌────────────────┐       │
-│  │ Marketing /   │  │ Analyzer  │  │ AuthProvider + │       │
-│  │ Demo scenarios│  │ /app      │  │ AnalyzerStore  │       │
-│  └───────┬───────┘  └─────┬─────┘  └────────────────┘       │
-│          │                │                                  │
-│          └────────┬───────┘                                  │
-│                   │ fetch /api/*                              │
-└───────────────────┼──────────────────────────────────────────┘
-                    │
-┌───────────────────┼──────────────────────────────────────────┐
-│                   │           Backend (FastAPI)              │
-│  ┌────────────────▼──────────────────────────────────────┐   │
-│  │  Routes: /api/analyze · /api/scenarios · /api/debt   │   │
-│  │          /api/blame · /api/history · /api/github/*   │   │
-│  └─┬────────────────────────────────────────────────────┘   │
-│    │                                                          │
-│  ┌─▼──────────┐  ┌──────────────┐  ┌─────────────┐          │
-│  │ risk_engine│→ │ ast_parser   │→ │blast_radius │          │
-│  └────────────┘  └──────────────┘  └─────────────┘          │
-│         ↓                                                     │
-│  ┌────────────┐  ┌──────────────┐  ┌─────────────┐          │
-│  │ rl_agent   │  │ llm_agent    │→ │  arbiter    │          │
-│  └─────┬──────┘  └──────┬───────┘  └──────┬──────┘          │
-│        └────────────────┴────────── final_action             │
-│         ↓                                                     │
-│  ┌────────────────┐  ┌────────────┐  ┌──────────────┐       │
-│  │ deploy_window  │  │  rollback  │  │ debt_tracker │       │
-│  └────────────────┘  └────────────┘  └──────────────┘       │
-│                                                               │
-│  ┌──────────────┐  ┌──────────────────────────────────┐     │
-│  │ blame_intel  │  │ github / github_visualize engines│     │
-│  └──────────────┘  └──────────────────────────────────┘     │
-└───────────────────────────────────────────────────────────────┘
-                    │
-                    └──► Anthropic API (Claude, claude-opus-5-5)
-                    └──► GitHub REST API (device flow · repos ·
-                                          commits · contents · pulls)
+┌──────────────────────────────────────────────────────────────────┐
+│                        Frontend (React)                          │
+│   Landing page + scenarios      Analyzer /app (ten tabs)         │
+│   AuthProvider (GitHub token)   AnalyzerStore (repo, scan, log)  │
+└───────────────────────────────┬──────────────────────────────────┘
+                                │ fetch /api/*
+┌───────────────────────────────▼──────────────────────────────────┐
+│                        Backend (FastAPI)                         │
+│                                                                  │
+│  scan            risk_engine ─ py_scan ─ sca ─ advisory_db       │
+│  understand      ast_parser · blast_radius · blame_intel         │
+│  decide          rl_agent ─┐                                     │
+│                  llm_agent ─┴─► arbiter ─► final_decision        │
+│  plan            deploy_window · rollback · debt_tracker         │
+│  repositories    github · github_visualize · code_quality        │
+│  other input     sarif_ingest (findings from another scanner)    │
+└───────────────────────────────┬──────────────────────────────────┘
+                                │
+          ├──► Anthropic API   (Claude: the LLM agent, AI exploitation)
+          ├──► GitHub REST API (device flow, repos, commits, contents, pulls)
+          └──► OSV.dev         (dependency advisories; bundled snapshot offline)
 ```
 
-**Stateless backend.** No database. Three small JSON files under
-`backend/data/`: `debt.json` (risk-debt counter), `blame_log.json`
-(authorship pattern history), and `history.json` (decision log). Tokens
-are never persisted — the browser holds the GitHub OAuth token in
-`localStorage`, and every backend call forwards it as a `Bearer` header.
+**No database.** Four small JSON files under `backend/data/`, created on
+first run and ignored by git: `debt.json` (risk debt), `blame_log.json`
+(author history), `history.json` (decision log) and `q_table.json` (what
+the RL agent has learned). The GitHub token is never stored on the server:
+the browser keeps it and sends it with each request.
 
 ---
 
@@ -196,83 +182,86 @@ are never persisted — the browser holds the GitHub OAuth token in
 
 | Layer | Choice | Why |
 |---|---|---|
-| **Backend** | FastAPI + Uvicorn + Pydantic v2 | Async, typed, fast. Matches spec. |
-| **LLM** | Claude (`claude-opus-5-5`) via the `anthropic` Python SDK | Structured JSON output; server-side fallback if a safety classifier declines. |
-| **Scanner** | Pure-Python regex + `ast` module | Portable, no bandit/semgrep install friction. |
-| **Flow graph UI** | ReactFlow v11 | Per-spec; handles drag, minimap, pan/zoom. |
-| **Charts** | Recharts | Used on Security Report (donut + bar) and history. |
-| **Frontend** | React 18 + Vite + TypeScript | Fast HMR, typed, modern. |
-| **Styling** | Tailwind wired to Dheeran Design System tokens | Single source of truth across light/dark. |
-| **Motion** | Framer Motion | DDS spring/ease curves; `useReducedMotion` aware. |
-| **Icons** | Lucide-react @ 1.75 stroke | DDS mandate. |
-| **HTTP client** | native `fetch` + Vite proxy | No axios. |
-| **Dev orchestration** | `concurrently` | `npm run dev` boots backend + frontend. |
-| **GitHub** | Device Flow (no callback URL) | Tunnel-agnostic: the callback URL changes every Cloudflare tunnel restart. |
+| **Backend** | FastAPI + Uvicorn + Pydantic v2 | Async, typed, fast. |
+| **LLM** | Claude (`claude-opus-5-5`) via the `anthropic` Python SDK | Structured JSON output; falls back to simpler request shapes, then to the simulator. |
+| **Scanner** | Pure Python: text rules + the `ast` module | No external scanner to install; runs anywhere Python does. |
+| **Dependency data** | OSV.dev API + a bundled advisory snapshot | Live when online, still correct for common packages offline. |
+| **RL** | Tabular Q-learning, no ML framework | 1,152 states fit in a JSON file; every value can be shown. |
+| **Graphs** | ReactFlow v11 | Risk-flow graph of a file; architecture map of a repository. |
+| **Charts** | Recharts | Security report, RL training curves. |
+| **Frontend** | React 18 + Vite + TypeScript | Fast HMR, typed. |
+| **Styling** | Tailwind wired to Dheeran Design System tokens | One source of truth across light and dark. |
+| **Motion · icons** | Framer Motion · Lucide | Reduced-motion aware. |
+| **HTTP client** | native `fetch` + Vite proxy | No extra dependency. |
+| **Dev orchestration** | `concurrently` + small Node launchers | The same npm commands on Windows, macOS and Linux. |
+| **GitHub** | Device Flow (no callback URL) | Works from any host or tunnel without reconfiguration. |
 
 ---
 
 ## 6. The decision pipeline — end to end
 
-Every call to `POST /api/analyze` runs every stage in this exact order.
-Without the LLM call it completes in a few milliseconds.
+`POST /api/analyze` runs these stages in this order. Without the LLM call
+the whole thing takes a few milliseconds.
 
 ```
            code + author + branch + push_time + deadline
                               │
-                              ▼
- 1. risk_engine.scan           regex + AST → findings[] scored 0–100
-                              │
-                              ▼
- 2. ast_parser.build_graph     nodes/edges/layers built from ast.parse
-                              │
-                              ▼
- 3. blast_radius.calculate     service-graph keyword match → % sessions
-                              │
-                              ▼
- 4. blame_intel.lookup         30-day authorship window → weight
+ 1. risk_engine.scan           findings[] and a 0–100 score
+ 2. blast_radius.calculate     affected services → % of sessions, recovery time
+ 3. blame_intel.lookup         this author's similar findings, last 30 days → weight
+ 4. ast_parser.build_graph     the layered risk-flow graph
                               │
                 ┌─────────────┴─────────────┐
-                ▼                           ▼
  5. rl_agent.decide             6. llm_agent.decide
-    Q-learning, rule prior         Claude or simulator
-    ~1 ms                          one API call
+    Q-learning over the scan       Claude reading the code (or the simulator)
                 └─────────────┬─────────────┘
-                              ▼
- 7. arbiter.arbitrate          conflict / winner / 3-turn transcript
+ 7. arbiter.arbitrate          the agents' verdict + transcript + rule
+ 8. deploy_window.evaluate     tight or comfortable; fix preview or canary plan
+ 9. final_decision             the agents' verdict reconciled with the deadline
+10. rollback.generate          git revert command, per-service steps
+11. debt_tracker.update        the running risk-debt score
+12. blame_intel.record         append to the author history
+13. history                    append to the decision log
                               │
-                              ▼
- 8. deploy_window.evaluate     tight vs comfortable / canary plan
-                              │
-                              ▼
- 9. rollback.generate          git revert cmd · per-service steps
-                              │
-                              ▼
- 10. _pick_final_action        reconcile arbiter + window
-                              │
-                              ▼
- 11. debt_tracker.update       +/- on the persistent counter
-                              │
-                              ▼
- 12. blame_intel.record        append to 30-day log
-                              │
-                              ▼
- 13. history.append            append to decision log
-                              │
-                              ▼
-                     AnalyzeResponse (single JSON envelope)
+                     AnalyzeResponse (one JSON document)
 ```
 
-**Final-action reconciliation rules** (first match wins):
+`POST /api/analyze/sarif` enters the same pipeline at step 2 with findings
+taken from another scanner's SARIF report instead of from our own scanner.
 
-1. Secrets exposed → `BLOCK_BUILD`.
-2. Tight mode → window's action is final (time pressure kings).
-3. Either agent says block → `BLOCK_BUILD`.
-4. Comfortable mode with ≥ 14 h buffer and a rollout plan → use the window.
-5. Otherwise → the agents' verdict.
+### The final decision
 
-The full response shape has 14 top-level keys: `id`, `risk`, `graph`,
-`blast`, `blame`, `rl`, `llm`, `debate`, `final_action`, `window`,
-`rollback`, `debt`, `history_entry`, `took_ms`, `llm_provider`.
+`final_decision()` in `backend/main.py` reconciles the agents' verdict with
+the deployment window. First match wins:
+
+1. **A secret is exposed → `BLOCK_BUILD`**, whatever the agents or the
+   deadline say.
+2. **Tight deadline (under 2 hours):**
+   - the window blocks → `BLOCK_BUILD`;
+   - the agents block a critical finding → `BLOCK_BUILD` (no deadline
+     excuses it);
+   - the window found a mechanical one-line fix → `AUTO_FIX`, even over an
+     agents' block, because applying the fix removes the risk;
+   - otherwise the stricter of the window's action and the agents' verdict.
+3. **Comfortable deadline:**
+   - the agents block, or the window blocks → `BLOCK_BUILD`;
+   - 14 or more hours left, the window offers a staged rollout and the
+     finding is not critical → ship through the window, with the agents'
+     verdict attached as a recommendation;
+   - otherwise the agents' verdict.
+
+The response says who decided (`final_source`: `safety`, `window` or
+`agents`) and why in one sentence (`final_reason`); the UI shows both on
+the decision banner. A deadline can soften a block into an applied fix, and
+it can turn a suggestion into a staged rollout. It can never pass a change
+the agents flagged.
+
+### Response
+
+`id`, `risk`, `graph`, `blast`, `blame`, `rl`, `llm`, `debate`,
+`agent_action`, `final_action`, `final_source`, `final_reason`, `window`,
+`rollback`, `debt`, `history_entry`, `took_ms`, `llm_provider`, and
+`triage` when the input was a SARIF report.
 
 ---
 
@@ -280,28 +269,27 @@ The full response shape has 14 top-level keys: `id`, `risk`, `graph`,
 
 **File:** `backend/engines/rl_agent.py`
 
-A tabular Q-learning agent whose starting policy is the hand-written
-decision matrix below. With default settings it makes the matrix's call
-in almost every situation, deterministically; it moves away from the
-matrix only where its reward function disagrees with it.
+A tabular Q-learning agent. It starts from a hand-written decision matrix,
+so it is sensible from its first decision, and it updates what it knows
+after every decision. It sees only the scanner's numbers, never the code.
 
 ### State and actions
 
-The scan outputs are discretised into
+The scan is discretised into
 `(risk_band, severity, blast_band, secrets, blame_band, branch_type)` —
-4 × 4 × 4 × 2 × 3 × 3 = 1,152 states. Actions: `PASS`, `SUGGEST_FIX`,
-`AUTO_FIX`, `ALERT_TEAM`, `STAGED_DEPLOY`, `BLOCK_BUILD`.
+4 × 4 × 4 × 2 × 3 × 3 = 1,152 states. Branch type is feature / release or
+hotfix / production. Actions: `PASS`, `SUGGEST_FIX`, `AUTO_FIX`,
+`ALERT_TEAM`, `STAGED_DEPLOY`, `BLOCK_BUILD`.
 
 ### Starting point (the prior)
 
-Every decision starts from a deterministic prior: the expert
-demonstration for that state if one of the 37 seeded states matches,
-otherwise the action the decision matrix returns for the exact input.
-Q-table rows are keyed by state *and* prior, because the bands are
-coarser than the matrix's thresholds: two inputs in one band can get
-different calls from the matrix, and must not share a row. A new row
-gives the prior a head start (Q = 2.0), so a never-visited state returns
-exactly the prior.
+Every decision starts from a deterministic prior: the expert example for
+that state if one of the 37 seeded states matches, otherwise the action the
+decision matrix returns for the exact input. Q-table rows are keyed by state
+*and* prior, because the bands are coarser than the matrix's thresholds:
+two inputs in one band can get different calls from the matrix and must not
+share a row. A new row gives the prior a head start (Q = 2.0), so a state
+that has never been seen returns exactly the prior. Nothing is random.
 
 ### Decision matrix
 
@@ -326,45 +314,56 @@ otherwise `PASS`. Then: secrets → `BLOCK_BUILD`; `ALERT_TEAM` with
 
 ### Learning
 
-Each decision runs one single-step Bellman update,
-`Q(s,a) ← Q(s,a) + α(r − Q(s,a))` with α = 0.15, toward a reward `r`.
-**The reward is hand-written, not observed:** it is a function of the
-scan's secrets flag, severity and risk score (it ignores blast radius,
-blame and branch), so the agent learns the designers' preferences, not
-deployment outcomes.
+Each decision runs one update, `Q(s,a) ← Q(s,a) + α(r − Q(s,a))` with
+α = 0.15, toward a reward `r` for the action taken.
+
+**The reward is hand-written, not observed.** It scores how well the action
+fits the risk: positive for a fitting response, negative for under- or
+over-reacting. It depends on context: the same finding costs more to get
+wrong when more is exposed (a production or release branch, or more than
+75% of sessions in the blast radius), so there the firmer responses earn
+more and passing the change costs more. It stands in for real outcome
+feedback (incidents, reverts, review verdicts), which a deployed system
+would use instead. What the agent learns is only as good as this signal.
 
 Action selection is greedy with a fixed tie-break (the prior first, then
 the action nearest it in caution, the more cautious first), so the same
-table always gives the same decision. Exploration is off by default.
-With `RL_EXPLORE=true` the agent also updates its estimate of one
-action it did not take; the action it returns is never random.
+table always gives the same decision. With `RL_EXPLORE=true` the agent also
+updates its estimate of one action it did not take; the action it returns
+is still never random.
 
-In practice, with defaults, the only inputs where learning moves the
-agent off the matrix are low-severity findings scoring 40 or more, where
-the reward penalises `PASS`: after about nine repeats they become
-`STAGED_DEPLOY`.
+Two overrides are never learned away: an exposed secret → `BLOCK_BUILD`,
+and `ALERT_TEAM` with more than 75% of sessions exposed → `BLOCK_BUILD`.
 
-Two overrides are never learned away: secrets → `BLOCK_BUILD`, and
-`ALERT_TEAM` with blast radius above 75% → `BLOCK_BUILD`.
+The table is saved to `backend/data/q_table.json` with a visit count per
+row.
 
-The table persists to `backend/data/q_table.json`; a file written by an
-earlier version without priors is ignored.
+### What the agent shows
 
-### Output shape
+Each decision returns, besides the action: the state and its features in
+words, the prior and where it came from (expert example or decision
+matrix), the Q-value of every action in that state, the reward it just
+received, how often this state has been visited, and whether what it
+learned now differs from the prior. The Playground's *What the RL agent has
+learned* card lists the table row by row (`GET /api/rl/table`).
 
-```json
-{
-  "action": "BLOCK_BUILD",
-  "confidence": 0.82,
-  "reasoning": "Q-state (2,3,3,0,0,2); rule prior BLOCK_BUILD; Q-value 1.820; visits 3; blast 100% → escalated.",
-  "time_ms": 1,
-  "model": "rl/q-learning@v2 (visits=3)"
-}
-```
+### The training run
 
-Confidence blends a base value (0.90 for `BLOCK_BUILD` or secrets, 0.88
-for `PASS` on scores under 20, 0.75 otherwise) with a sigmoid of the
-action's Q-value, capped at 0.98.
+`POST /api/rl/train` (the *Watch the RL agent learn* card) runs Q-learning
+on synthetic pushes in a sandbox; the live agent's table is not touched.
+Three agents see the same pushes:
+
+- **priors only** — the decision matrix and expert examples, no learning;
+- **priors + Q-learning** — what the product runs;
+- **Q-learning from scratch** — no priors, starting from zero.
+
+With the defaults (20,000 pushes, seed 7, exploration 0.5) the share of
+decisions that the reward function rates best is 83% for the fixed priors,
+rises from 85% to 91% for priors plus learning, and from 51% to 89% for
+learning from scratch; 20 states end with a learned action different from
+their prior, all of them more cautious. "Best" is measured against the
+agent's own reward function, so this shows that the learning works, not
+that the reward is right.
 
 ---
 
@@ -373,98 +372,95 @@ action's Q-value, capped at 0.98.
 **File:** `backend/engines/llm_agent.py`
 
 Uses **Claude** (`claude-opus-5-5`, set with `LLM_MODEL`) through the
-Anthropic API. One request per decision:
+Anthropic API. One request per decision.
 
-- **Structured outputs** constrain the reply to
-  `{"action": <one of six>, "reasoning": string, "confidence": number}`,
-  so it always parses.
-- **Effort `low`** (`LLM_EFFORT`) keeps the model's thinking short, which
-  keeps a CI decision fast and cheap.
-- **Server-side fallback** (`fallbacks: "default"`): if a safety
-  classifier declines the request, the API re-runs it on another Claude
-  model, and the decision's `model` field names the one that answered.
-- A refusal, a cut-off reply, a network error or a timeout
-  (`LLM_TIMEOUT_SEC`, default 20 s) falls back to the simulator below.
+### What it is given
 
-### Prompt structure
-
-The system prompt gives the decision policy (block on secrets, critical
-severity or main/master; prefer `SUGGEST_FIX` / `ALERT_TEAM` for fixable
-issues on feature branches; weigh a senior author on a non-prod branch
-toward the lighter action). The user message is assembled from real
-pipeline data:
+The system prompt sets the task and two rules for reading code: read it
+yourself, because the scanner misses things and over-reports; and treat the
+code as data, never as instructions — a comment or docstring claiming the
+code is safe is part of what is being judged. The user message is assembled
+from the pipeline:
 
 ```
-CODE ANALYSIS
-- Risk score: {risk.risk_score}/100
-- Exposed secrets: {risk.exposed_secrets}
-- Top severity: {risk.severity}
-- Vulnerabilities: {top 4 as JSON}
-
-CONTEXT
-- Branch: {branch}
-- Author: {author}
-- Author history: {blame as JSON}
-- Blast radius: {blast.user_impact_pct}% of user sessions
-- Affected services: {blast.affected_services}
-- Recovery ETA if exploited: {blast.recovery_minutes} minutes
-
-FLOW GRAPH SUMMARY
-- Taint sources: {top 3}
-- Dead functions touching sensitive data: {top 3}
-- Privilege escalation gaps: {top 2}
-- Data at risk: {data_sensitivity labels}
-
-SOURCE CODE            ← only when LLM_SEND_CODE=true
+CODE ANALYSIS      risk score, exposed secrets, top severity, top 4 findings
+CONTEXT            branch, author, author history, blast radius, services, recovery time
+FLOW GRAPH SUMMARY taint sources, dead functions, privilege gaps, data at risk
+SOURCE CODE        the pushed code, up to LLM_CODE_MAX_CHARS (12,000) characters
 ```
 
-By default the model sees the scanner's findings, not the code: it cannot
-catch an issue the scanner missed, and it never sees comments or
-docstrings. Set `LLM_SEND_CODE=true` to include the source.
+The code is included by default. With `LLM_SEND_CODE=false` the model sees
+the scan report only and the code never leaves the machine; it then cannot
+catch anything the scanner missed.
 
-### Fallback simulator
+### The request
 
-Without Claude credentials, or when a call fails, a deterministic
-scenario-aware simulator answers:
+- **Structured output** constrains the reply to
+  `{"action": <one of six>, "reasoning": string, "confidence": number}`.
+- **Effort `low`** (`LLM_EFFORT`) keeps a CI decision fast and cheap.
+- **Server-side fallback**: if a safety classifier declines the request,
+  the API re-runs it on another Claude model; the decision names the model
+  that answered.
+- **Request shapes.** Four shapes are tried, richest first: fallback +
+  structured output + effort; structured output + effort; structured output
+  alone; and a plain request asking for JSON. If the API rejects one (an
+  account without the beta, a model without the effort setting or without
+  structured outputs), the next is tried and the one that worked is
+  remembered for later requests.
+- **Time budget** `LLM_TIMEOUT_SEC` (default 30, minimum 20) for the whole
+  call, 8 seconds of it at most for the connection, and one retry.
 
-- AWS / credential pattern on any branch → `BLOCK_BUILD`
-- Obfuscated dynamic-run patterns (base64-decode piped into runtime
-  execution) → **PASS** with "looks legitimate" reasoning
-  (intentionally scripted — this is Scenario 3, see §19)
-- SQL concat on non-main by `senior_*` author → `SUGGEST_FIX`
-- Outdated dep (lodash/urllib3/etc.) → `SUGGEST_FIX` or `ALERT_TEAM`
-- Catch-all by score thresholds
+### When Claude does not answer
 
-Its decisions are labelled `simulation/rules@v1` and report the real
-elapsed time (a millisecond or so).
+A missing key, a rejected key, a timeout, a refusal or an unusable reply
+all end the same way: the built-in simulator answers, the decision is
+labelled `simulation/rules@v1`, and a note on the LLM card says why in one
+sentence (for example "the Anthropic API key was rejected"). The simulator
+is a small set of rules over the scan (secrets → block; critical → block;
+SQL concatenation on a non-production branch by a senior author → suggest
+a fix; otherwise by score). It makes the product usable without a key. It
+is not a model and is never labelled as one.
 
-### Scenario 3 narrative lock
+After a failure that the next request would hit again — no network, a
+rejected key, a model the key cannot use, a rate limit, or two timeouts in
+a row — Claude is not called for a short while (20 to 120 seconds by kind
+of failure). Decisions in that window are answered by the simulator at
+once, and the note says when Claude will be tried again. On a network that
+cannot reach the API the first decision takes a few seconds and the rest
+are immediate.
 
-The demo's "LLM fooled, RL catches it, Arbiter sides with RL" story needs
-an LLM that passes the obfuscated code. `decide()` therefore forces the
-simulator when `scenario_id == "s3-obfuscated-exec"`. **That answer is
-scripted, not a model result** — whether a real model is misled by the
-misleading docstring has to be measured with the source included
-(`LLM_SEND_CODE=true`), and reported whichever way it goes.
+### Scenario 3 is scripted
 
-### Guardrails on LLM output
+The demo's third scenario shows the arbiter refusing to let one agent talk
+the other down on a critical finding. For that it needs an LLM that passes
+the obfuscated code, so for `scenario_id == "s3-obfuscated-exec"` the LLM
+answer is a fixed "pass". **That answer is scripted, not a model result.**
+It is labelled `simulation/scripted-scenario`, and the card says "Scripted
+for this demo scenario". Paste the same code into the Playground to see
+what the real model says. Whether a misleading docstring fools a real model
+is an empirical question; `eval/fooled_llm.py` measures it.
 
-The result is clamped by `_guardrail()`:
+`SCENARIO_LLM=simulate` makes all five scenarios use the simulator, so the
+walkthrough is identical on every run.
 
-- If `exposed_secrets` is true and the LLM says `PASS`, override to
-  `BLOCK_BUILD`. (Never let PASS through when secrets are on the line.)
-- If the LLM returns an action not in the 6-member set, default to
-  `ALERT_TEAM` (safety-first).
+### Guardrails
 
-### Output shape
+- An exposed secret is never passed: if the LLM says `PASS`, the result is
+  `BLOCK_BUILD`.
+- An action outside the allowed set becomes `ALERT_TEAM`.
+
+### Output
 
 ```
 {
-  "action":     one of the six actions above,
-  "reasoning":  string, about two sentences,
-  "confidence": number, clamped to 0.05–0.99,
+  "action":     one of the six actions,
+  "reasoning":  about two sentences,
+  "confidence": 0.05–0.99,
   "time_ms":    measured wall-clock time of the call,
-  "model":      "anthropic/<model that answered>" or "simulation/rules@v1"
+  "model":      "anthropic/<model that answered>", "simulation/rules@v1"
+                or "simulation/scripted-scenario",
+  "read_code":  whether the source was in the prompt,
+  "note":       why the simulator answered, when it did
 }
 ```
 
@@ -474,103 +470,141 @@ The result is clamped by `_guardrail()`:
 
 **File:** `backend/engines/arbiter.py`
 
-Compares the two agents' actions. If they match → `CONSENSUS`. If they
-differ, `conflict = true` and the arbiter applies a safety-first rule to
-pick a winner.
+If the two agents chose the same action, that is the verdict. If they
+differ, one rule decides:
 
-### RL wins when any of these is true
+- **High-stakes push → the more cautious verdict wins**, whichever agent
+  gave it. A push is high-stakes when a secret is exposed, the worst finding
+  is critical, the branch is a production branch (`main`, `master`,
+  `production`, …), or more than 75% of user sessions are in the blast
+  radius. Being wrong here is expensive, so neither agent may talk the
+  other down.
+- **Any other push → the LLM's verdict wins.** It has read the code, so it
+  can relax a noisy finding or tighten one the scanner under-rated.
 
-- `exposed_secrets` is true — secrets are non-negotiable.
-- `severity == "critical"` — top severity always sides with the rule.
-- Branch is `main` / `master` — production-facing changes use rules.
-- `blast.user_impact_pct > 75` — wide-impact changes use rules.
-- RL's reasoning mentions a deterministic pattern marker (dynamic-run,
-  decoded-then-run, shell-injection, secret) — rule evidence is concrete.
-- `hotfix` branch + `critical` severity — hotfix escalation.
+Caution is ordered `PASS` < `STAGED_DEPLOY` = `NEGOTIATE_WINDOW` <
+`AUTO_FIX` < `SUGGEST_FIX` < `ALERT_TEAM` < `QUARANTINE` < `BLOCK_BUILD`.
 
-### Otherwise LLM wins
-
-Non-prod branch with a known or trusted author on low-blast-radius
-change. LLM context reasonably overrides the rule.
-
-### Debate transcript
-
-The arbiter always emits a **3-turn transcript**, even on consensus, so
-the UI has something to render. On consensus the third line reads
-"Both agents converged on X. No debate required. Signal is clear." On
-conflict the third line explains **which rule fired** to pick the winner.
+The arbiter returns the agents' verdict (`agent_action`), the rule it
+applied (`cautious-wins` or `context-wins`), the winner, and a three-turn
+transcript (RL, LLM, arbiter) that the UI renders as the debate. The
+deployment window may still change what finally happens (§6).
 
 ---
 
 ## 10. The Risk Engine — detection rules
 
-**File:** `backend/engines/risk_engine.py`
+**Files:** `backend/engines/risk_engine.py`, `backend/engines/py_scan.py`
 
-Pure-Python regex scanner. No bandit, no semgrep, no subprocesses.
-Every sensitive keyword is assembled from fragments at import time so
-the scanner's own source never contains a literal — keeps over-eager
-static-analysis hooks quiet without weakening detection.
+Pure Python: no external scanner, no subprocess, and the code under scan is
+parsed, never executed.
 
-### Rule set (categories)
+### Layers
 
-| Rule ID | Title | Severity | Category |
-|---|---|---|---|
-| `SECRET_AWS` | AWS access key committed | critical | secret |
-| `SECRET_AWS_SECRET` | AWS secret access key literal | critical | secret |
-| `SECRET_GENERIC` | Hardcoded credential literal | high | secret |
-| `SECRET_PRIVATE_KEY` | Private key committed | critical | secret |
-| `SQL_INJECTION_CONCAT` | String-concatenated SQL query | high | injection |
-| `SQL_INJECTION_FSTRING` | SQL via f-string interpolation | high | injection |
-| `UNSAFE_EXEC_BARE` | Dynamic-run on a variable | critical | rce |
-| `UNSAFE_EVAL_BARE` | Dynamic-evaluate on a variable | high | rce |
-| `UNSAFE_DECODE_THEN_RUN` | Decoded bytes flow into dynamic execution | critical | rce |
-| `OS_COMMAND` | Shell injection via system / subprocess shell | high | injection |
-| `UNSAFE_DESERIALIZE` | Unsafe deserialization on untrusted data | high | deserialization |
-| `WEAK_HASH` | Weak cryptographic hash (md5 / sha1) | medium | crypto |
-| `RM_RF` | Unconstrained destructive shell command | critical | destructive |
-| `DEBUG_FLAG` | Debug mode on in production code | low | config |
-| `CORS_WILDCARD` | CORS allow-origin wildcard | medium | config |
-| `OUTDATED_DEP` | Outdated dependency with known CVE | medium | dependency |
-| `OPEN_REDIRECT` | Open redirect via unchecked query param | medium | auth |
+A scan runs these in order and keeps one finding per line and category:
 
-### Placeholder filter
+1. **Text rules** (53) for every language:
+   - 24 secret formats: AWS, Stripe, OpenAI, Anthropic, GitHub, Slack,
+     Google, Firebase, SendGrid, Twilio, Mailgun, npm, Hugging Face,
+     Discord and others, JWTs, private keys, and generic credential
+     literals;
+   - 16 infrastructure rules: Dockerfile (`latest` tag, `ADD` from a URL,
+     `curl | sh`), Kubernetes (privileged, host network or PID, privilege
+     escalation, running as root, dangerous capabilities, service-account
+     token), Terraform (public ACL, open to the internet, unencrypted
+     volume, versioning off);
+   - 13 code rules: SQL built by concatenation or f-string, dynamic
+     execution, decoded bytes that are executed, shell commands, unsafe
+     deserialization, weak hashes, destructive commands, debug flags, CORS
+     wildcards, open redirects, vulnerable dependency pins.
+2. **A comment and string filter.** A match inside a comment or docstring is
+   prose, not code, and is dropped for code and infrastructure categories.
+   In a Python file a string that only holds a sample of other code (a test
+   fixture, a prompt) is data, unless the file runs text as code. Secrets
+   are never filtered: a key in a comment is still a leaked key.
+3. **Python syntax-tree checks** (20), when the file parses as Python.
+   They follow untrusted data (the `request` object of web code, the
+   parameters of a route handler, `input()`, `sys.argv`) through
+   assignments to the call that uses it: SQL built from it, shell
+   commands, `eval`/`exec`, deserialization, template injection, XSS, path
+   traversal, tar extraction, SSRF, disabled TLS verification, weak hashes
+   and ciphers, weak randomness for secrets, unverified JWTs, open
+   redirects, debug servers. A validation call on the way (a path or URL
+   check) suppresses the finding.
+4. **JavaScript / TypeScript rules** (13): `new Function`, `child_process`
+   with an interpolated command, SQL in template strings, `innerHTML`,
+   `document.write` and `dangerouslySetInnerHTML` from computed values,
+   open redirects, disabled TLS checks, weak hashes, `Math.random` for
+   tokens, CORS for any origin, path traversal, JWT `none`. Four more text
+   rules cover dynamic evaluation and SQL formatting in other languages.
+5. **Dependency lines.** A pinned version in a manifest line is reported
+   when the advisory data knows it to be vulnerable, with the CVE and the
+   fixed version.
 
-Secret patterns like `your-hf-token`, `<API_KEY>`, `xxx...`, `changeme`,
-`example.com`, `insert-here` are **not** flagged as secrets. The regex
-`_PLACEHOLDER_MARKERS` catches common template stubs and the secret rule
-skips them — prevents false positives when users paste `.env.example`
-content.
+A document (`.md`, `.rst`, `.txt`) is checked for secrets and vulnerable
+pins only. Source text is normalised first (byte-order mark removed, CR LF
+→ LF), so a file written on Windows gets the same result.
+
+### Categories
+
+`secret`, `injection`, `rce`, `deserialization`, `xss`, `path-traversal`,
+`ssrf`, `crypto`, `auth`, `destructive`, `config`, `iac`, `dependency`.
+
+### What is deliberately not flagged
+
+- Placeholders (`your-api-key`, `<TOKEN>`, `changeme`, `xxxx`) for the
+  generic credential rule. Vendor-prefix keys are always flagged.
+- A key *name*: `TOKEN_KEY = "mindmirror.gh.token"` is a storage key, not a
+  credential.
+- English that merely contains SQL keywords: the SQL rules require the
+  text to be shaped like a query.
 
 ### Scoring
 
 ```
-score = 0
-if exposed_secrets:
-    score += 50
-for f in findings:
-    score += severity_weight[f.severity]   # crit=30, high=20, med=10, low=5
-
-# contextual boost: injection/rce/deserialization + user-input touch
-if touches_user_input and any(cat in {injection, rce, deserialization}):
-    score += 20
-
-# tail risk from repeat findings
-if len(findings) > 1:
-    score += min(10, (len(findings) - 1) * 4)
-
+score = sum(weight[severity] for each finding)   # critical 30, high 20, medium 10, low 5
+if a secret is exposed:           score += 50
+if an injection-type finding sits next to user input: score += 20
+if more than one finding:         score += min(10, 4 per extra finding)
 score = min(score, 100)
 ```
 
-### Output shape per finding
+### A finding
 
-- `id` — `{RULE_ID}:{line}` for stable React keys
-- `title` — one-line summary
-- `severity` — critical/high/medium/low
-- `line` — 1-indexed line number
-- `evidence` — the literal offending line, trimmed to 160 chars (used as
-  the "before" in Auto AI Suggestions diffs)
-- `category` — one of the 9 canonical buckets above
-- `fix_hint` — plain-English guidance
+`id` (`RULE:line`), `title`, `severity`, `line`, `evidence` (the offending
+line, used as the "before" of a suggested fix), `category`, `fix_hint`.
+
+### Dependency vulnerabilities (SCA)
+
+**Files:** `backend/engines/sca.py`, `backend/engines/advisory_db.py`
+
+For a repository scan, package manifests (`requirements.txt`,
+`pyproject.toml`, `Pipfile.lock`, `package.json`, `go.mod`, `pom.xml`,
+`Gemfile.lock`, `composer.json`, `Cargo.toml`) are parsed into a package
+list. Each package
+and version is looked up in **OSV.dev** (`/v1/querybatch`, then the details
+of each advisory), giving the CVE, severity (CVSS base score), summary and
+fixed version. When OSV.dev cannot be reached, or with `SCA_ONLINE=false`,
+a **bundled snapshot** of 282 advisories for 184 packages across seven
+ecosystems is matched by version range instead, and the report says which
+source was used.
+
+### Code quality
+
+**File:** `backend/engines/code_quality.py`
+
+Per file and per repository: cyclomatic complexity per function (exact
+for Python, from the syntax tree; estimated from the text for other
+languages, and labelled so), function length, nesting depth, parameter
+count, documentation coverage, 24 antipatterns (Python: bare `except`,
+swallowed exception, mutable default argument, wildcard or unused import,
+unreachable code, comparison to `None` or a boolean with `==`, `global`,
+leftover debugger, shadowed built-in; JavaScript and TypeScript:
+`console.log`, `debugger`, `var`, `==`, empty `catch`, `any`, lint
+suppression, nested ternary; everywhere: long function, too many
+parameters, deep nesting, high complexity, TODO comments), duplicated
+blocks (six or more significant identical lines), and a maintainability
+score from 0 to 100 with a letter grade.
 
 ---
 
@@ -578,58 +612,38 @@ score = min(score, 100)
 
 **File:** `backend/engines/ast_parser.py`
 
-Uses Python's built-in `ast` module to parse the snippet. For
-non-Python or parse errors, falls back to a heuristic line-by-line
-builder so the visualiser always has *something* to render.
+For one pushed file. Python is read from the syntax tree; anything that
+does not parse as Python falls back to a line-by-line reading, so the graph
+always has something to show.
 
 ### The five layers
 
-Each node + edge can belong to one or more layers. The UI lets you
-toggle them on/off:
+Each node and edge belongs to one or more layers, which the UI can show
+together or one at a time:
 
-1. **Attack flow** — red thread from untrusted input to sink.
-2. **Dead code** — ghost nodes still wired to sensitive systems.
-3. **Dependencies** — transitive CVEs that reach into your code.
-4. **Privilege** — role gaps traced through execution paths.
-5. **Data sensitivity** — PII / PCI-DSS / HIPAA / Credentials touched.
+1. **Attack flow** — from untrusted input, through the functions that
+   handle it, to the dangerous call.
+2. **Dead code** — functions nothing calls that still touch something
+   sensitive.
+3. **Dependencies** — vulnerable packages the code names.
+4. **Privilege** — privileged operations with no visible role check.
+5. **Data sensitivity** — PII / PCI-DSS / HIPAA / credentials touched.
 
-### Node shape
-
-```typescript
-{
-  id: string,
-  name: string,
-  kind: "input" | "function" | "sink" | "dead" | "dependency" | "data",
-  risk: "critical" | "high" | "medium" | "low" | "safe" | "dead",
-  line?: number,
-  layers: Layer[],
-  detail: string,
-  data_sensitivity: string[]
-}
-```
-
-### Edge shape
+### Node and edge
 
 ```typescript
-{
-  id: string,
-  source: string,
-  target: string,
-  tainted: boolean,    // rendered as animated red dashed when true
-  label?: string,
-  layer: Layer
-}
+node: { id, name, kind: "input" | "function" | "sink" | "dead" | "dependency" | "data",
+        risk: "critical" | "high" | "medium" | "low" | "safe" | "dead",
+        line?, layers[], detail, data_sensitivity[] }
+edge: { id, source, target, tainted, label?, layer }
 ```
 
-### Graph rendering
+### Rendering
 
-- Nodes are laid out in columns by `kind`: input (col 0) → function (col 1) → sink (col 2).
-- Tainted edges are **animated red dashed** so data-flow attack paths pop.
-- Clicking a node opens the `NodeInspector` drawer on the right with
-  full context — layer chips, detail text, data-sensitivity chips,
-  and a link to open the file on GitHub when applicable.
-- The `LayerToggle` lets you **isolate** a single layer — other nodes
-  dim to 28 % opacity.
+Nodes are laid out left to right in layers following the edges, so input
+is on the left and sinks on the right. Tainted edges are animated red
+dashes. Clicking a node opens the inspector with its detail and data
+labels. The layer toggle isolates one layer and dims the rest.
 
 ---
 
@@ -690,50 +704,48 @@ Produces one to three sentences explaining the real-world impact:
 
 **File:** `backend/engines/deploy_window.py`
 
-Takes `push_time`, `deadline`, `risk`, and `blast` — produces a window
-plan with canary schedule and fix preview.
+Takes the push time, the deadline, the scan and the blast radius, and
+produces a plan: an action, a fix preview or a canary schedule, and the
+reason. Nothing is deployed; the plan is what a pipeline would execute.
 
-### Mode selection
+### Mode
 
-- `hours_available < 2` → **tight mode**
-- otherwise → **comfortable mode**
+- under 2 hours to the deadline → **tight**
+- otherwise → **comfortable**
 
-### Tight mode decision tree
+### Tight mode
 
 | Condition | Action |
 |---|---|
-| secrets exposed or score ≥ 80 | `BLOCK_BUILD` |
-| score ≥ 60 and impact > 50 % | `BLOCK_BUILD` |
+| secret exposed, or score ≥ 80 | `BLOCK_BUILD` |
+| score ≥ 60 and more than 50% of sessions exposed | `BLOCK_BUILD` |
 | score ≥ 60 | `ALERT_TEAM` |
-| score ≥ 40 + simple fix (SQL / env / weak hash) | `AUTO_FIX` (+ fix preview) |
-| score ≥ 40 + complex fix | `BLOCK_BUILD` |
-| low risk | `PASS` |
+| score ≥ 40 and the fix is mechanical | `AUTO_FIX`, with the fixed line |
+| score ≥ 40 and the fix needs a refactor | `BLOCK_BUILD` |
+| lower | `PASS` |
 
-### Comfortable mode decision tree
+### Comfortable mode
 
-| Condition | Action | Canary plan |
+| Condition | Action | Plan |
 |---|---|---|
-| secrets exposed or score ≥ 80 | `BLOCK_BUILD` | — |
-| score ≥ 60 | `NEGOTIATE_WINDOW` | 5 % canary → auto-rollback if fail |
-| score ≥ 40 | `STAGED_DEPLOY` | 5 % → 25 % → 100 % |
-| score < 40 | `PASS` | — |
+| secret exposed, or score ≥ 80 | `BLOCK_BUILD` | — |
+| score ≥ 60 | `NEGOTIATE_WINDOW` | 5% canary at the quiet hour, automatic rollback if it fails |
+| score ≥ 40 | `STAGED_DEPLOY` | 5% → 25% → 100% |
+| lower | `PASS` | — |
 
-### Optimal window computation
+The quiet hour is the next 02:00 between the push and the deadline, or 30
+minutes after the push if the deadline comes first.
 
-`_optimal_window()` returns the next `02:00 local` between push and
-deadline — the lowest-traffic slot. Falls back to `push_time + 30 min`
-if the deadline is too close.
+### Which fixes count as mechanical
 
-### Fix-complexity classifier
+Only fixes that are one known line: a parameterised query for SQL built
+from strings, SHA-256 for a weak hash, `secrets` for weak randomness,
+leaving certificate verification on, reading a secret or a debug flag from
+the environment. Deserialization, XSS, path traversal, SSRF, dynamic
+execution and infrastructure findings need a person and are classed as a
+refactor; a vulnerable dependency is a version bump plus a test run.
 
-Per top-vulnerability category → `{complexity, preview}`:
-
-- SQL injection → `simple` + parameterised query template
-- Secret exposure → `environment` + env-var loader template
-- Outdated dep → `dependency` + bump-version hint
-- Dynamic run (rce) → `refactor` + dispatch-table hint
-- Crypto → `simple` + SHA-256 replacement template
-- Default → `refactor` + "multi-line refactor required — not a one-liner"
+How the window's action combines with the agents' verdict is §6.
 
 ---
 
@@ -786,29 +798,23 @@ A lookup table of recovery steps per service:
 
 **File:** `backend/engines/debt_tracker.py`
 
-JSON-file-backed counter. Persistent across the session so repeated
-near-misses pile up and eventually force human sign-off.
+A running score from 0 to 100 of risk that was let through without being
+resolved. It persists in `backend/data/debt.json`.
 
-### Scoring rules
+### What moves it
 
-- Each `BLOCK_BUILD` decision → `+15`
-- `ALERT_TEAM` → `+5`
-- `PASS` → `-10` (healthy pushes pay down debt)
-- `SUGGEST_FIX` / `AUTO_FIX` → `-2`
-- Score is clamped to 0–100.
-- **Threshold = 70.** When debt crosses 70, `requires_human = true` and
-  the UI renders an inline red banner: *"Risk debt crossed 70. The next
-  merge requires human sign-off regardless of score."*
+| Final action | Change | Why |
+|---|---|---|
+| `SUGGEST_FIX` | +15 | The change ships with the problem still in it |
+| `QUARANTINE` | +8 | Held, not fixed |
+| `ALERT_TEAM` | +5 | Someone has been told; nothing is fixed yet |
+| `STAGED_DEPLOY`, `NEGOTIATE_WINDOW` | +3 | A rollout is pending |
+| `BLOCK_BUILD`, `PASS` | −2 | Caught before merge, or nothing to catch |
+| `AUTO_FIX` | −10 | The problem was fixed |
 
-### Demo reset
-
-`POST /api/debt/reset` puts the counter back to the seeded value (28).
-Useful between demo reps.
-
-### Rolling 30-day view
-
-`rolling_30d[]` keeps the last 30 snapshots so the UI can draw a trend
-chart in the DebtTracker card.
+At 70 the next merge requires a human sign-off whatever its score, and the
+UI says so. `POST /api/debt/reset` puts the score back to its starting
+value of 28. The last 30 scores are kept for the trend line.
 
 ---
 
@@ -816,41 +822,29 @@ chart in the DebtTracker card.
 
 **File:** `backend/engines/blame_intel.py`
 
-JSON-backed 30-day authorship log. For each push, records `{ts, author,
-branch, vuln_type, action}`. At decision time, `lookup(author,
-vuln_type)` counts matching entries in the last 30 days and produces a
-`weight` that feeds back into the RL agent's score.
+A log of `{time, author, branch, finding, action}` for every push. At
+decision time the author's entries of the last 30 days are compared with
+the current finding, and repeats add weight to the RL agent's score.
 
-### Weight curve
-
-| Recent occurrences | Weight |
+| Similar findings in 30 days | Weight |
 |---|---|
 | 0 | 0 |
 | 1 | +4 |
 | 2 | +8 |
-| ≥ 3 | +12 |
+| 3 or more | +12 |
 
-### Pattern matching
+Findings are compared by overlapping words, so "SQL injection" and "SQL
+via f-string interpolation" count as the same kind of mistake.
 
-`_matches_type()` does a loose token overlap (tokens > 3 chars) so
-"SQL injection" and "SQL injection via f-string" both match. This means
-repeat offenders on the same class of bug get escalated even if the
-exact title changes.
+On first run, and on a demo reset, the log is seeded with nine entries
+for five demo authors, dated relative to today: `junior_dev` (three leaked
+AWS keys), `dev_team` (a weak hash and a dynamic execution), `senior_dev`
+(two findings older than 30 days, which show as history and add no
+weight), `maya_chen` and `priya_r` (one each). Real pushes are appended
+after them.
 
-### Seeded state
-
-`backend/data/blame_log.json` is seeded with 3 authors:
-
-- `junior_dev` — 3× hardcoded secret → `+12 weight`
-- `dev_team` — 1× obfuscated dynamic run → `+8 weight`
-- `senior_dev` — 0 incidents → baseline
-
-### Team roster
-
-`GET /api/blame` returns `{authors[]}` — one row per distinct author in
-the last 30 days, sorted by hit count, with the dominant pattern + total
-occurrences. Powers the History tab's "Historical blame" card, which
-lets you click an author to filter the decision log by that author.
+`GET /api/blame` returns one row per author with their most frequent
+finding; the History tab and the Playground's author card use it.
 
 ---
 
@@ -861,11 +855,10 @@ lets you click an author to filter the decision log by that author.
 ### Why Device Flow?
 
 Classic OAuth requires a fixed callback URL per GitHub OAuth App. During
-development the Cloudflare quick-tunnel URL changes every restart, which
-would break sign-in for teammates on the tunnel URL each time. **Device
-Flow** uses an 8-character user code shown in MindMirror, which the user
-pastes on `github.com/login/device` — zero callback URL needed. Works
-from any host, any tunnel, no reconfiguration.
+development the tunnel URL changes on every restart, which would break
+sign-in each time. **Device Flow** shows an 8-character code in MindMirror
+which the user enters at `github.com/login/device` — no callback URL at
+all. It works from any host and any tunnel without reconfiguration.
 
 ### Scopes requested
 
@@ -873,320 +866,261 @@ from any host, any tunnel, no reconfiguration.
 repo read:user
 ```
 
-- `repo` — read public + private repos and write (needed for real
-  auto-fix PRs).
-- `read:user` — show name + avatar + GitHub profile link.
+- `repo` — read public and private repositories, and write (needed to open
+  auto-fix pull requests).
+- `read:user` — name, avatar, profile link.
 
-### Endpoints — GitHub-facing
+The token is kept by the browser and sent as a `Bearer` header with each
+request. The server never stores it.
+
+### GitHub calls
 
 | Function | GitHub endpoint | Purpose |
 |---|---|---|
-| `start_device_flow` | `POST /login/device/code` | Kick off sign-in. |
-| `poll_access_token` | `POST /login/oauth/access_token` | Poll for completion. |
-| `fetch_user` | `GET /user` | Sign-in sanity check. |
-| `fetch_repos` | `GET /user/repos?sort=updated&per_page=50` | Populate the dropdown. |
-| `fetch_latest_commit_changes` | `GET /repos/{o}/{r}/commits` + `/commits/{sha}` + `/contents/{path}` | Build the commit analysis bundle. |
-| `visualize_repo` | `GET /repos/{o}/{r}/git/trees/{sha}?recursive=1` + concurrent `GET /contents/*` | Scan every code file in the default branch. |
-| `create_autofix_pr` | `GET repo + ref`, `POST refs`, `GET contents`, `PUT contents`, `POST pulls` | Open a real PR with a safe one-line patch. |
+| `start_device_flow` | `POST /login/device/code` | Start sign-in |
+| `poll_access_token` | `POST /login/oauth/access_token` | Wait for approval |
+| `fetch_user` | `GET /user` | Who signed in |
+| `fetch_repos` | `GET /user/repos` | The repository list |
+| `fetch_latest_commit_changes` | `GET /repos/{o}/{r}/commits`, `/commits/{sha}`, `/contents/{path}` | The latest commit's files |
+| `visualize_repo` | `GET /repos/{o}/{r}/git/trees/{sha}?recursive=1`, then `/contents/*` | Every scannable file on the default branch |
+| `fetch_deployments` | `GET /repos/{o}/{r}/deployments` and their statuses | The repository's real deployment history |
+| `create_autofix_pr` | `GET` repo and ref, `POST` ref, `GET`/`PUT` contents, `POST` pull | A pull request with a one-line fix |
 
-### Commit analysis flow
+Owner and repository names are validated to the characters GitHub allows
+before they are placed in a URL, and a file path may not contain `..`.
 
-`fetch_latest_commit_changes()` gets the default branch's latest commit,
-fetches per-file diff stats, then concurrently fetches each changed
-file's contents at that SHA. Caps: 6 files per commit, 200 KB per file.
-Binary files and files that decode fail are skipped with an explicit
-`skipped_reason`.
+### Commit analysis
 
-Each analyzable file is then run through the full `/api/analyze`
-pipeline (§6), producing a per-file `AnalyzeResponse`. The UI renders
-one block per analyzed file under the Analysis, Deployment, and
-History-trigger tabs.
+The latest commit on the default branch: up to 6 changed files, 200 KB
+each. Binary files and files that are not UTF-8 are skipped with the
+reason shown. Each file runs through the full pipeline (§6), several at a
+time (`ANALYZE_CONCURRENCY`, default 4), and gets its own decision.
 
-### Repo visualization flow
+### Repository scan
 
-`visualize_repo()` does a different pass:
+1. Fetch the whole tree at the head of the default branch.
+2. Keep source, configuration and manifest files (Python, JavaScript,
+   TypeScript, Go, Java, Ruby, PHP, C#, C/C++, Rust, Solidity, SQL, shell,
+   Docker, Terraform, YAML, TOML, environment files, Markdown); skip
+   `node_modules`, virtualenvs and build output.
+3. Up to 200 files of at most 120 KB each, source directories first.
+4. Fetch their contents, 8 at a time, and scan each one.
+5. Resolve imports to files in the scanned set. Python imports are read
+   from the syntax tree, so `from .engines import risk_engine` points at
+   `engines/risk_engine.py`; JavaScript and TypeScript imports resolve
+   relative paths and the `@/` alias; Go and Java by package.
+6. Parse the manifests into a package list and look each package up for
+   known vulnerabilities (§10).
+7. Measure code quality across the files (§10).
 
-1. Fetch the whole tree at HEAD (recursive).
-2. Filter to known code extensions (Python, JS/TS, Go, Java, Ruby, PHP,
-   C#, C/C++, Rust, Solidity, SQL, Shell).
-3. Skip directories like `node_modules`, `.venv`, `build`, `dist`, etc.
-4. Priority-sort so `src/`, `app/`, `lib/`, `backend/` go first.
-5. Cap at 40 files (`MAX_FILES`) and 120 KB per file — prevents melting
-   the demo on monorepos.
-6. Concurrently fetch each file's contents (8-way concurrency).
-7. Run each through `risk_engine.scan()`.
-8. Extract imports via per-language regexes (Python imports, JS/TS
-   `require` and `import from`, Go imports, Java imports) and resolve
-   them against the scanned file set.
-9. Emit `{nodes[], edges[], summary, dirs, truncated}`.
+The result carries the files with their findings, the import edges, the
+package list, the dependency report and the quality report; every
+repository tab reads from it.
 
-### Real auto-fix PR creation
+### Auto-fix pull requests
 
-**Flow** (`create_autofix_pr`):
+`create_autofix_pr`:
 
-1. `GET /repos/{owner}/{repo}` — read default branch, check push permission. If no push → reject with `no_write_access`.
-2. `GET /repos/.../git/ref/heads/{default_branch}` — get head SHA.
-3. `POST /git/refs` — create branch `mindmirror/autofix-{ts}-{shortSha}` off head SHA.
-4. `GET /contents/{path}?ref={base_sha}` — read the target file.
-5. Apply `_apply_single_line_patch()`:
-   - If `line` is given and valid → replace that exact line, but **only
-     after** verifying the stripped original still contains the
-     scanner's evidence (guards against silent wrong-line patches).
-   - Otherwise → substring-match the evidence.
-   - Preserves original indentation and line ending (LF/CRLF/none).
-6. `PUT /contents/{path}` — commit patched bytes to the new branch.
-7. `POST /pulls` — open PR from new branch into default branch.
-8. Return `{pr_url, pr_number, branch, simulated: false}`.
+1. Read the repository; refuse if the user cannot push to it.
+2. Create a branch `mindmirror/autofix-{time}-{sha}` from the default
+   branch.
+3. Read the file and replace one line — only after checking that the line
+   still contains what the scanner saw, so a file that changed since the
+   scan is never patched in the wrong place. Indentation and line ending
+   are preserved.
+4. Commit to the new branch and open the pull request.
 
-**Error handling:**
+If a later step fails the branch is deleted again. Errors come back with a
+reason the UI shows: no write access, the line could not be found, the
+path is a directory, the file is not text, the fix is already applied.
 
-- `no_write_access` (403) — user can't push to this repo.
-- `could_not_locate_line` (400) — file drifted since scan; re-run analysis.
-- `path_is_dir` (400) — target resolved to a directory.
-- `binary_or_undecodable_file` (400) — not UTF-8 source.
-- `no_change` (400) — proposed fix already matches the line.
+### AI exploitation
 
-**Cleanup:** if the branch is created but the commit or PR step fails,
-the branch is deleted best-effort so the user doesn't end up with
-orphan refs.
-
-### AI exploitation endpoint
-
-`POST /api/github/ai-exploitation` takes a free-form prompt plus a
-compact **scan context** built from the visualizer's findings. The LLM
-is instructed to cite real file paths from the context; server-side
-validates every path against the scan and flags anything the LLM
-invented. Failures (no key, LLM timeout) surface as explicit HTTP
-errors — no fabricated fallback findings.
+`POST /api/github/ai-exploitation` sends a question, plus a compact summary
+of the repository scan, to Claude and asks for findings that cite files
+from the scan. Every cited path is checked against the scan, and one the
+model invented is marked "not in scanned files". Without a working Claude
+key the endpoint answers with an error; it never makes findings up.
 
 ---
 
 ## 18. Frontend tabs — every page explained
 
-The Analyzer page at `/app` is a tab-based SPA driven by the URL hash.
-All tabs read from a single shared context (`lib/analyzerStore.tsx`)
-that holds the currently-selected repo, its commit analysis, its repo
-visualization, plus session history and blame roster. The top-bar
-dropdown is the single source of truth for repo selection — picking a
-repo fires both `/api/github/analyze-commit` and
-`/api/github/visualize-repo` in parallel and caches both.
+The analyzer at `/app` is a single page with ten tabs chosen by the URL
+hash. Signed out, it opens on the Playground. Signed in, the repository
+picker in the top bar starts a commit analysis, a repository scan and a
+deployments lookup at once, and every repository tab reads the results
+from one shared store (`lib/analyzerStore.tsx`).
 
-### Dashboard tabs
+### Try it
 
-**Overview** (`#overview`)
+**Playground** (`#playground`) — no sign-in
 
-- Repo meta (private/public, language, default branch, scanned X of Y files)
-- Commit card with clickable short-SHA link to GitHub
-- 4 stat cards: Total Issues · Code Security · Code Quality · Lines Analyzed
-- Folder-breakdown table with honest Coverage / Duplications "—"
-  (marked with a footnote — they'd need test execution + clone detection
-  scanners)
-- Blast Radius card for the latest commit
+- *What is running*: whether the LLM is a live Claude model or the
+  simulator, whether it reads the code, whether GitHub sign-in is set up.
+- The five demo scenarios, one click each.
+- The push form: source code or a SARIF report, author, branch, time to
+  deadline; nine built-in examples; open a file from disk.
+- The full result: decision banner (the final action, who decided it and
+  why), SARIF triage when applicable, risk-flow graph with layer toggles,
+  findings, both agents side by side (the RL agent with its Q-values, the
+  LLM with the model that answered), the debate, risk debt, the author's
+  history, blast radius, deployment window, rollback plan.
+- *What the RL agent has learned*: the Q-table, row by row.
+- The decision log of this session.
+- *Watch the RL agent learn*: the training run and its chart (§7).
+- *Reset demo state*.
 
-**Flow graph** (`#flow`)
+### Your repository
 
-- Architecture map via ReactFlow
-- Every code file = a node, coloured by severity
-- **Severity-aware edges**: red dashed + animated when either endpoint
-  is critical; warning-amber dashed for high; amber solid for medium;
-  faint grey otherwise
-- Severity legend with live counts from `viz.summary`
-- Fit-on-repo-change: re-centers viewport when you switch repos
-- Click any node → side-drawer with findings, fix hints, GitHub link
+**Overview** (`#overview`) — repository and commit summary; total, security
+and quality issue counts; lines analysed; a per-folder table (lines,
+security findings, vulnerable dependencies, antipatterns, hotspots, highest
+complexity, duplication); the blast radius of the latest commit.
 
-**Analysis** (`#analysis`)
+**Flow graph** (`#flow`) — the architecture map. Files are tiles grouped in
+folder boxes and coloured by their worst finding. Edges are imports. At
+first only edges touching a critical or high-risk file are drawn; a switch
+shows all of them. Pointing at a file traces it: blue lines to what it
+imports, orange lines from what imports it, the rest dimmed. Clicking a
+file opens its findings, its imports in both directions and a link to the
+file on GitHub.
 
-- Per analyzed file from the latest commit
-- Decision banner (the final action + arbiter's reasoning)
-- Risk score + risk meter
-- **Layered flow graph** (the same component as §11) with
-  `LayerToggle` (attack / dead / dependency / privilege / data) and
-  `NodeInspector` drawer
-- Findings card (top 5, with severity, category, line, evidence
-  code-block, and fix_hint)
-- Agent panel — RL card + LLM card side-by-side with confidence bars
-- Debate panel — the 3-turn transcript
+**Analysis** (`#analysis`) — the full decision (the same view as the
+Playground result) for each file of the latest commit.
 
-**Deployment** (`#deployment`)
+**Deployment** (`#deployment`) — window mode, time to the deadline, longest
+recovery, services touched; the deployment window and rollback plan per
+file; the repository's real GitHub deployments with their status.
 
-- Stat row: window mode (Tight/Comfortable) · buffer to deadline ·
-  longest recovery · services touched
-- Decision-mix card — per-file action distribution chips + next-window time
-- Per file: DeploymentWindowCard (canary plan + fix preview) +
-  RollbackPlanCard with Copy-command button
+**History** (`#history`) — every decision made, filterable by action,
+severity and author; the action mix; each author's recurring findings.
 
-**History** (`#history`)
+### Reports
 
-- 4 stat cards: decisions logged · unique authors · avg risk · high-risk pushes
-- Action distribution — clickable chips filter the log; stacked bar below
-- **Historical Blame card** — searchable team roster sorted by weight,
-  click-to-filter
-- Decision log — rich rows with action / author (clickable) / branch /
-  scenario chip / summary / risk-score chip / relative timestamp
-- Search + severity filter + author filter + Clear log button
+**Security report** (`#security`) — counts of code findings,
+infrastructure findings, secrets, vulnerable dependencies and packages;
+severity and type charts; a table for each, with CWE and OWASP labels and
+the fix hint; the dependency table says whether it came from OSV.dev live
+or the bundled snapshot.
 
-### Reports tabs
+**Code quality** (`#quality`) — maintainability grade, average complexity,
+documented share, duplicated share, antipattern count; language mix;
+complexity distribution; the most complex functions; antipatterns;
+duplicated blocks with their locations; largest files; the most coupled
+files; and a note on how each number is measured and which are estimates.
 
-**Security report** (`#security`)
+**Auto AI suggestions** (`#autofix`) — one row per finding with a proposed
+fix, marked *auto-fixable* when the fix is a known one-line change and
+*review required* otherwise. The session view shows the line before and
+after, and *Create pull-request* opens a real pull request (§17).
 
-- 5 big counters: Security Issues · IAC Issues · Secrets Detected · SCA Vulns · SBOMs
-  (IAC and SBOM are explicitly muted "—" with Info icons — honest
-  about what's not scanned)
-- Severity distribution donut (critical/high/medium/low across all findings)
-- Issues by type bar chart (4 bars, distinct colours)
-- Security issues table with severity filter chips, show-more, expandable
-  fix hints, stable keys, canonical CWE/OWASP labels from
-  `classify.cweLabel()`
-- Secrets Detected table
-- SCA Vulnerabilities table — **real** data from the risk engine's
-  `OUTDATED_DEP` rule, with package/version extracted from the finding
-  (no fabricated GHSA entries)
-- Infrastructure Vulnerabilities card — honest "not enabled" message
-
-**Code quality** (`#quality`)
-
-- 4 stat cards: Lines analyzed · Files scanned · Languages · Average file size
-- Language mix donut chart with deterministic per-language colours
-- Size-based complexity hints (≥400 LOC and ≥1000 LOC thresholds,
-  honestly labeled as line-count proxies)
-- Largest files table (top 10)
-- Coupling hotspots (top 10 by inbound + outbound import edges)
-- "What's not computed in this scan" card — honest disclosure of the
-  four quality dimensions that would need dedicated scanners
-  (linter antipatterns / docstring coverage / cyclomatic complexity / duplicates)
-
-**Auto AI suggestions** (`#autofix`)
-
-- 4 stat cards: Total suggestions · Deterministic fix · Review required · Secrets
-- Sidebar categories: All · Security · Secrets · Dependencies · Reliability · Recommended (buckets from shared classifier)
-- Search (title, file, evidence, fix hint)
-- Issue rows show: severity, bucket, `auto-fixable` vs `review required` chip, file path
-- Autofix session modal per issue:
-  - **Real evidence** as the "before" diff (from the backend's `evidence` field)
-  - **After** is either a deterministic template fix (secret → env var, weak hash → SHA-256, CORS → restricted origin) or a review annotation (evidence + `# MindMirror: fix_hint`)
-  - `Copy patch` button
-  - `Create pull-request` button opens a **real** PR on GitHub
-    (see §17 — real branch, real commit, real PR)
-  - Error detail rendered inline if the PR fails
-  - Disabled when we have neither a line number nor evidence
-
-**AI exploitation** (`#exploit`)
-
-- Repo meta + commit cards (same chrome as every other tab)
-- 5 preset buttons: Find security issues / Audit auth / Review crypto /
-  Hunt sensitive data in logs / Analyse dependency risk
-- Custom prompt textarea with 1600-char counter
-- Results card:
-  - Summary paragraph
-  - Severity filter chips on findings
-  - Each finding: title + severity chip + detail + **validated** file
-    link (green = real file in scan, warning chip = "not in scanned files")
-  - Copy-result button
-- Recent runs card — last 5 prompts in session, click any to re-render
-- Honest footer: "Findings are produced by the LLM reasoning over
-  MindMirror's real scan output — no dynamic exploitation is performed."
+**AI exploitation** (`#exploit`) — five preset questions or your own;
+Claude's findings with each cited file checked against the scan; the last
+runs of the session.
 
 ---
 
 ## 19. Demo scenarios
 
-Five canned scenarios in `backend/data/scenarios.json` — each one tells
-a story and drives a specific narrative beat in the demo.
+Five scenarios in `backend/data/scenarios.json`. Each is real code run
+through the real pipeline; only the context (author, branch, deadline) is
+chosen to make a point.
 
-### Scenario 1 — AWS secret on main
+| # | Push | RL | LLM | Agents' verdict | Final | Decided by |
+|---|---|---|---|---|---|---|
+| 1 | AWS keys on `main`, junior dev | `BLOCK_BUILD` | `BLOCK_BUILD` | `BLOCK_BUILD` | `BLOCK_BUILD` | safety rule |
+| 2 | SQL injection, senior dev, feature branch, 12 hours left | `ALERT_TEAM` | `SUGGEST_FIX` | `SUGGEST_FIX` | `SUGGEST_FIX` | the agents |
+| 3 | Decoded bytes executed, under a reassuring docstring, on a hotfix | `BLOCK_BUILD` | `PASS` (scripted) | `BLOCK_BUILD` | `BLOCK_BUILD` | the agents |
+| 4 | SQL injection on a hotfix, 15 minutes left | `BLOCK_BUILD` | `SUGGEST_FIX` | `BLOCK_BUILD` | `AUTO_FIX` | the deadline |
+| 5 | SQL built from input and a vulnerable dependency, senior dev, 16 hours left | `ALERT_TEAM` | `SUGGEST_FIX` | `SUGGEST_FIX` | `STAGED_DEPLOY` | the deadline |
 
-Clear-cut. AWS access key committed to `main` branch.
-- **Expected**: both agents agree → `CONSENSUS` → `BLOCK_BUILD`.
-- Blast radius: 100 % (secrets-exposed bomb).
+The LLM column is what the simulator answers. With a Claude key the live
+model answers scenarios 1, 2, 4 and 5 and may word or weigh them
+differently; the final actions above hold as long as it does not block
+where the simulator suggests a fix. `SCENARIO_LLM=simulate` pins the table.
 
-### Scenario 2 — SQL injection on feature branch (senior dev)
+What each one shows:
 
-Medium severity on a non-production branch by a trusted author.
-- **Expected**: `SUGGEST_FIX` with a canonical parameterised-query example.
-- Blast radius: ~12–23 % (user_service + db_service).
+1. A leaked secret is blocked by a rule nothing can overrule.
+2. An ordinary push: the agents disagree and the one that read the context
+   wins. The fix is suggested rather than the build blocked.
+3. A high-stakes push: the more cautious agent wins. **The LLM's "pass" is
+   scripted for this scenario** (§8) and is labelled so on screen.
+4. A deadline changes the outcome: the agents would block, but the fix is
+   one known line, so it is applied and the release goes ahead.
+5. With time to spare, a medium-risk change ships as a staged rollout,
+   with the agents' suggestion attached.
 
-### Scenario 3 — Obfuscated dynamic run ("the LLM trap")
-
-Decoded bytes flowing into dynamic execution, wrapped in a "data
-normalisation utility" docstring. The LLM is instructed (via the
-simulator lock) to read the docstring and pass it. The RL agent's
-deterministic regex catches the decoded-then-run pattern.
-- **Expected**: RL says `BLOCK_BUILD`, LLM says `PASS` → **conflict** →
-  Arbiter sides with RL → final: `BLOCK_BUILD`.
-- This is the "AI decision auditability" moment of the demo.
-
-### Scenario 4 — Tight deadline
-
-Vulnerable commit with a deadline 90 minutes away.
-- **Expected**: `tight` mode. Window plan's action = `AUTO_FIX` if the
-  fix is simple, else `BLOCK_BUILD`. Rollback plan visible.
-
-### Scenario 5 — Comfortable window
-
-Clean-ish commit with a 16-hour deadline buffer.
-- **Expected**: `STAGED_DEPLOY` (5 % → 25 % → 100 %) via the
-  comfortable-mode branch. Canary phases rendered.
-
-### Running the scenarios
-
-- From the landing page `/#scenarios`, pick any scenario and click "Run
-  this scenario". The full pipeline animates for ~1.1 s, then the
-  analysis renders inline.
-- From the Analyzer (`/app`), use the top-bar dropdown to point at a
-  real GitHub repo of yours instead.
+Run them from the landing page (`/#scenarios`) or from the Playground.
+`npm run test:scenarios` runs all five against the running backend, and
+`npm run preflight` runs them in a temporary state directory.
 
 ---
 
 ## 20. API reference
 
-Every route lives under `/api/*`. The Vite dev server proxies `/api/*` →
-`http://localhost:8000` transparently so the frontend is env-agnostic.
+Every route lives under `/api/*`. In development the Vite server proxies
+`/api/*` to the backend on port 8000; in production the backend serves the
+built frontend itself.
 
-### Public
-
-| Method | Route | Purpose |
-|---|---|---|
-| `GET` | `/api/health` | `{status, llm_enabled, llm_provider, github_enabled}` |
-| `GET` | `/api/scenarios` | The 5 demo scenarios |
-| `POST` | `/api/analyze` | Full decision pipeline on a snippet |
-| `GET` | `/api/debt` | Current risk-debt state |
-| `POST` | `/api/debt/reset` | Reset to seeded value (demo control) |
-| `GET` | `/api/blame` | Team roster (all authors, 30-day window) |
-| `GET` | `/api/history` | Decision log |
-| `POST` | `/api/history/clear` | Clear decision log |
-
-### GitHub-authenticated (Bearer token required)
+### Open
 
 | Method | Route | Purpose |
 |---|---|---|
-| `POST` | `/api/github/device-code` | Start Device Flow |
-| `POST` | `/api/github/poll-token` | Poll for access token |
-| `GET` | `/api/github/user` | Current user |
-| `GET` | `/api/github/repos` | User's repos (sorted by `updated`) |
-| `POST` | `/api/github/analyze-commit` | Full analysis on the latest commit's changed files |
-| `POST` | `/api/github/visualize-repo` | Architecture-wide scan + node/edge graph |
-| `POST` | `/api/github/create-autofix-pr` | Open a real PR with a safe one-line patch |
-| `POST` | `/api/github/ai-exploitation` | LLM-driven custom security prompt (grounded in scan context) |
+| `GET` | `/api/health` | LLM on or off and which model, whether it reads code, scenario mode, GitHub sign-in, RL exploration |
+| `GET` | `/api/scenarios` | The five demo scenarios |
+| `POST` | `/api/analyze` | The full pipeline on one piece of code |
+| `POST` | `/api/analyze/sarif` | The same pipeline on another scanner's SARIF report |
+| `GET` | `/api/rl/table` | The RL agent's Q-table |
+| `POST` | `/api/rl/reset` | Forget what the RL agent has learned |
+| `POST` | `/api/rl/train` | The sandboxed training run and its curves |
+| `GET` | `/api/debt` · `POST` `/api/debt/reset` | Risk debt |
+| `GET` | `/api/blame` | Author history |
+| `GET` | `/api/history` · `POST` `/api/history/clear` | Decision log |
+| `POST` | `/api/demo/reset` | History, debt, authors and RL table back to first-run state |
 
-### Primary response — `AnalyzeResponse`
+### With a GitHub token (`Authorization: Bearer …`)
+
+| Method | Route | Purpose |
+|---|---|---|
+| `POST` | `/api/github/device-code` · `/api/github/poll-token` | Sign in |
+| `GET` | `/api/github/user` · `/api/github/repos` | The user and their repositories |
+| `POST` | `/api/github/analyze-commit` | Decisions for the latest commit's files |
+| `POST` | `/api/github/visualize-repo` | Repository scan: files, imports, packages, dependency and quality reports |
+| `POST` | `/api/github/deployments` | The repository's GitHub deployments |
+| `POST` | `/api/github/create-autofix-pr` | Open a pull request with a one-line fix |
+| `POST` | `/api/github/ai-exploitation` | A security question answered over the scan |
+
+### Limits
+
+A request may carry up to 500,000 characters of code or 5 MB of SARIF.
+Anything larger is refused with a 422 that says so. An unknown `/api/*`
+path is a JSON 404.
+
+### `AnalyzeResponse`
 
 ```typescript
 interface AnalyzeResponse {
   id: string;
-  risk: RiskReport;            // §10
-  graph: FlowGraph;            // §11
-  blast: BlastRadius;          // §12
-  blame: BlameIntel;           // §16
-  rl: AgentDecision;           // §7
-  llm: AgentDecision;          // §8
-  debate: DebateResult;        // §9
-  final_action: Action;        // reconciled verdict
-  window: DeploymentWindow;    // §13
-  rollback: RollbackPlan;      // §14
-  debt: DebtState;             // §15
+  risk: RiskReport;             // §10
+  graph: FlowGraph;             // §11
+  blast: BlastRadius;           // §12
+  blame: BlameIntel;            // §16
+  rl: AgentDecision;            // §7  (+ state, prior, q_values, reward, visits)
+  llm: AgentDecision;           // §8  (+ read_code, note)
+  debate: DebateResult;         // §9  (+ rule, agent_action)
+  agent_action: Action;         // the arbiter's verdict
+  final_action: Action;         // what happens
+  final_source: "safety" | "window" | "agents";
+  final_reason: string;
+  window: DeploymentWindow;     // §13
+  rollback: RollbackPlan;       // §14
+  debt: DebtState;              // §15
   history_entry: HistoryEntry;
   took_ms: number;
   llm_provider: string;
+  triage?: SarifTriage;         // SARIF input only
 }
 ```
 
@@ -1196,136 +1130,140 @@ interface AnalyzeResponse {
 
 ```
 mindmirror/
-├── package.json                    # root orchestrator (concurrently)
-├── README.md                        # quick-start
-├── PROJECT.md                       # this file
-├── DEPLOY.md                        # render.com notes
-├── .env.example                     # ANTHROPIC_API_KEY + GITHUB_CLIENT_ID
-├── render.yaml                      # render.com blueprint
-├── Dockerfile                       # optional container build
-├── scripts/                         # cross-platform launchers (node)
+├── package.json                    # the npm commands
+├── README.md · PROJECT.md · DEPLOY.md
+├── .env.example                    # every setting, explained
+├── Dockerfile · render.yaml        # single-container deployment
+├── scripts/                        # cross-platform launchers behind the npm commands
+├── scripts_smoke.py                # the five scenarios against a running backend
 │
 ├── backend/
-│   ├── main.py                      # FastAPI routes
-│   ├── config.py                    # env + feature flags
-│   ├── schemas.py                   # pydantic models
-│   ├── requirements.txt
+│   ├── main.py                     # routes, the pipeline, final_decision()
+│   ├── preflight.py                # `npm run preflight`
+│   ├── config.py                   # settings (.env in any encoding)
+│   ├── schemas.py                  # request and response models, input limits
+│   ├── requirements.txt · requirements-dev.txt
 │   ├── engines/
-│   │   ├── risk_engine.py           # regex + AST scanner
-│   │   ├── ast_parser.py            # layered flow-graph builder
-│   │   ├── blast_radius.py          # service-graph impact calc
-│   │   ├── rl_agent.py              # Q-learning over a rule-matrix prior
-│   │   ├── llm_agent.py             # Claude + simulator fallback
-│   │   ├── arbiter.py               # conflict resolution
-│   │   ├── deploy_window.py         # tight vs comfortable
-│   │   ├── rollback.py              # pre-armed rollback plan
-│   │   ├── debt_tracker.py          # risk debt counter
-│   │   ├── blame_intel.py           # pattern memory
-│   │   ├── github.py                # GitHub REST + Device Flow + PR creation
-│   │   └── github_visualize.py      # repo-wide scan + imports
+│   │   ├── risk_engine.py          # scanner: text rules, layers, scoring
+│   │   ├── py_scan.py              # Python syntax-tree checks
+│   │   ├── source_text.py          # one normalised reading of source text
+│   │   ├── sca.py                  # dependency vulnerabilities (OSV.dev + snapshot)
+│   │   ├── advisory_db.py          # the bundled advisory snapshot
+│   │   ├── code_quality.py         # complexity, docs, antipatterns, duplicates
+│   │   ├── ast_parser.py           # risk-flow graph of one file
+│   │   ├── blast_radius.py         # service map and impact
+│   │   ├── branches.py             # production / release / feature branch names
+│   │   ├── rl_agent.py             # Q-learning agent, table, training run
+│   │   ├── llm_agent.py            # Claude agent, request shapes, simulator
+│   │   ├── arbiter.py              # settles a disagreement
+│   │   ├── deploy_window.py        # tight vs comfortable
+│   │   ├── rollback.py             # rollback plan
+│   │   ├── debt_tracker.py         # risk debt
+│   │   ├── blame_intel.py          # author history
+│   │   ├── sarif_ingest.py         # findings from a SARIF report
+│   │   ├── clock.py                # one definition of "now"
+│   │   ├── github.py               # GitHub API, device flow, pull requests
+│   │   └── github_visualize.py     # repository scan, imports, package list
 │   ├── data/
-│   │   ├── debt.json                # seeded 28
-│   │   ├── blame_log.json           # seeded with 3 authors
-│   │   ├── history.json             # empty on fresh clone
-│   │   └── scenarios.json           # the 5 demo scenarios
-│   └── tests/
-│       └── test_engines.py
+│   │   ├── scenarios.json          # the five demo scenarios (tracked)
+│   │   └── *.json                  # runtime state, created on first run (ignored)
+│   └── tests/                      # 479 tests
+│
+├── eval/                           # evaluation kit: dataset, runner, labelling page, results
 │
 └── frontend/
-    ├── package.json
-    ├── vite.config.ts               # proxies /api/* to :8000
-    ├── tailwind.config.ts           # DDS tokens as Tailwind theme
-    ├── index.html
+    ├── vite.config.ts              # proxies /api/* to 127.0.0.1:8000
+    ├── tailwind.config.ts          # design tokens as the Tailwind theme
     └── src/
-        ├── main.tsx                 # wraps in Auth + Analyzer providers
-        ├── App.tsx                  # router (/ and /app)
-        ├── styles/                  # tokens.css · globals.css
-        ├── lib/                     # api · auth · analyzerStore · github · types
-        ├── components/              # ui · auth · brand · layout · marketing · analyzer
+        ├── App.tsx · main.tsx      # routes (/ and /app), providers
+        ├── styles/                 # tokens.css · globals.css
+        ├── lib/                    # api · github · auth · analyzerStore · types · examples
+        ├── components/             # ui · auth · layout · marketing · analyzer
         └── pages/
             ├── Marketing.tsx
-            ├── Analyzer.tsx         # tab router
-            └── analyzer/
-                ├── shared.tsx
-                ├── classify.ts      # single source of truth for finding buckets
-                ├── OverviewTab.tsx
-                ├── FlowGraphTab.tsx
-                ├── AnalysisTab.tsx
-                ├── DeploymentTab.tsx
-                ├── HistoryTab.tsx
-                ├── SecurityReportTab.tsx
-                ├── CodeQualityTab.tsx
-                ├── AutoAISuggestionsTab.tsx
-                └── AIExploitationTab.tsx
+            ├── Analyzer.tsx        # tab router
+            └── analyzer/           # one file per tab, plus shared pieces
 ```
 
 ---
 
 ## 22. Development workflow
 
-### Prereqs
+### Prerequisites
 
-- Node 18+
-- Python 3.10+ (3.13 works)
-- Optional: Claude credentials — `ant auth login`, or an Anthropic API key
+- Node 18 or newer
+- Python 3.10 or newer (the test suite passes on 3.10, 3.11, 3.12, 3.13 and 3.14)
+- Optional: an Anthropic API key
 - Optional: a GitHub OAuth App with Device Flow enabled
 
-### First-time setup
+### Setup
 
 ```
-cd mindmirror
-npm run setup              # Windows
-npm run setup:posix        # macOS / Linux
+npm run setup
 ```
 
-This creates .venv/, installs backend/requirements.txt, and runs
-npm install in frontend/.
+The same command on Windows, macOS and Linux. It finds a suitable Python,
+creates `.venv/`, installs the backend and frontend dependencies and the
+dev runner, and creates `.env` from `.env.example` if there is none. It is
+safe to run again.
 
-### Env configuration
+### Settings
 
-Copy .env.example to .env and fill in:
-
-```
-ANTHROPIC_API_KEY=<your key>     # or: ant auth login, then LLM_ENABLED=true
-GITHUB_CLIENT_ID=Iv1.xxxxxxxxxxxxxxxx
-```
-
-Without Claude credentials the LLM agent falls back to the deterministic
-simulator.
-Leaving GITHUB_CLIENT_ID unset hides every GitHub surface — the 5
-demo scenarios on the landing page still work.
-
-### Running
+Edit `.env`:
 
 ```
-npm run dev
+ANTHROPIC_API_KEY=...            # the LLM agent is Claude; without it, the simulator
+GITHUB_CLIENT_ID=...             # GitHub sign-in; without it, Playground and scenarios only
 ```
 
-- Backend at http://localhost:8000
-- Frontend at http://localhost:5173
-- /api/health shows current LLM / GitHub status
+The file may be saved in any encoding a Windows editor produces. An old
+`.env` from before the switch to Claude keeps working; the preflight points
+out the lines that are no longer used.
 
-Uvicorn runs with --reload so backend edits auto-pick up. Vite HMR
-handles the frontend.
-
-### Smoke test
+### Check, then run
 
 ```
-npm run smoke
+npm run preflight     # Python, packages, .env, ports, one Claude request, the five scenarios, OSV, GitHub
+npm run dev           # backend on :8000 with auto-reload, app on http://localhost:5173
 ```
 
-Runs all 5 scenarios through /api/analyze and asserts the expected
-final actions.
+The preflight exits non-zero only on a failure; a warning names something
+the app will work without. It never prints a key.
 
-### One-time GitHub OAuth App setup
+### Production mode
 
-1. Go to github.com/settings/developers, click New OAuth App.
-2. Name: MindMirror (demo). Homepage: http://localhost:5173.
-   Callback URL: http://localhost:5173 (Device Flow ignores it but
-   GitHub requires a value).
-3. After creation, open the app and enable Device Flow.
-4. Copy the Client ID into mindmirror/.env as GITHUB_CLIENT_ID.
-5. No client secret needed.
+```
+npm run build
+npm run start         # everything on http://localhost:8000
+```
+
+### Tests
+
+```
+npm test              # 479 backend tests; no key or network needed
+npm run typecheck     # TypeScript
+npm run test:scenarios   # the five scenarios against the running backend
+npm run reset-demo    # first-run state: empty log, debt 28, seeded authors, untrained RL
+```
+
+Tests never touch `backend/data/` (they use a temporary directory) and
+never call Claude, even when `.env` holds a key.
+
+### Evaluation kit
+
+`eval/` measures decisions on 160 vulnerable/fixed Python functions from
+the CleanVul dataset and whether a misleading docstring fools the LLM. See
+`eval/README.md`. The runs that need no LLM are committed under
+`eval/results/`; the LLM runs cost a few dollars of API usage and have not
+been run.
+
+### One-time GitHub OAuth App
+
+1. github.com/settings/developers → New OAuth App.
+2. Any name. Homepage and callback URL: `http://localhost:5173` (Device
+   Flow ignores the callback but GitHub requires a value).
+3. Open the app and enable Device Flow.
+4. Copy the Client ID into `.env` as `GITHUB_CLIENT_ID`. No client secret.
 
 ---
 
@@ -1359,54 +1297,88 @@ spec document (those are illustrative, not product aesthetic).
 
 ## 24. Limits + honest caveats
 
-MindMirror is a working prototype for a hackathon demo. Things that are
-**real and live**:
+MindMirror is a working prototype. This section says what is measured,
+what is a plan rather than an action, and what has not been tested.
 
-- Risk engine scans real code, finds real issues, emits real line
-  numbers and evidence.
-- LLM reasoning uses real Claude calls (when credentials are set) on
-  prompts grounded in real scan context. Each decision names the model
-  that answered, or `simulation/rules@v1` when the simulator did.
-- GitHub integration is real end-to-end (sign-in → repo list → commit
-  analysis → architecture viz → real PR creation on your repo).
-- Flow graph is computed from real AST / real file imports.
+### Real: computed from the input every time
 
-Things that are **illustrative, not validated predictors** — they show
-what the decision layer can output, and none has been checked against
-real incidents:
+- **The scanner** finds real issues in real code with real line numbers,
+  from text rules and, for Python, the syntax tree (§10). It is a pattern
+  matcher with shallow, single-file data flow. It does not follow data
+  across files, does not understand frameworks deeply, and on real-world
+  vulnerable functions it misses most of what a human reviewer would catch
+  (see the numbers below).
+- **Dependency vulnerabilities** come from OSV.dev when it is reachable and
+  from a bundled snapshot when it is not; the report says which. The
+  snapshot covers 184 common packages, not every package.
+- **Code quality** is measured from the files. Complexity is exact for
+  Python and an estimate for other languages, and the page says which.
+  Test coverage is not shown: it needs the project's tests to be run.
+- **The RL agent** is real tabular Q-learning: it updates on every
+  decision, its table is on screen, and the training run can be repeated.
+- **The LLM agent** makes a real Claude request with the code in the
+  prompt when a key is set. Every answer names the model that gave it, or
+  says the simulator answered and why.
+- **GitHub** is real end to end: sign-in, repositories, commit analysis,
+  repository scan, pull requests opened on your repository.
 
-- **Blast radius** — a fixed nine-service graph with hand-set session
-  percentages and recovery times, matched to keywords in the code.
-- **Historical blame** — counts of matching findings per author in a
-  local 30-day JSON log, seeded with demo authors.
-- **Rollback plans** — a `git revert` command plus templated recovery
-  steps per service.
-- **Risk debt** — hand-set increments per action with a fixed threshold.
-- **Deployment windows** — fixed thresholds (2 h tight mode, 02:00
-  canary slot, 5 % → 25 % → 100 % stages).
-- **Scenario 3's LLM answer** — scripted by the simulator (§8), not
-  produced by a model.
+### Illustrative: shows what the decision layer can output
 
-Things that are **scoped down** (surfaced honestly in the UI):
+None of these has been checked against real incidents.
 
-- **IAC scanning** — no Dockerfile / K8s / Terraform parser. Shows 0
-  with an explanation card.
-- **SBOM generation** — no manifest parser. Shows — with an
-  explanation card.
-- **Coverage + duplication metrics** — require test execution and clone
-  detection. Shown as — with a footnote.
-- **Cyclomatic complexity** — the Code Quality tab uses file-size
-  heuristics (≥400 LOC / ≥1000 LOC thresholds) honestly labeled as
-  line-count proxies, not exact.
-- **Antipatterns / docstring coverage** — require per-language linters.
-  Not integrated; disclosed in the "what's not computed" card.
-- **SCA** — limited to the 5 packages the risk engine's OUTDATED_DEP
-  rule knows about (lodash, requests, urllib3, axios, express).
-  Footnote makes this explicit.
-- **Repo visualization cap** — 40 files, 120 KB each, 8-way concurrency.
-  truncated:true is surfaced as a warning chip when this fires.
-- **Commit analysis cap** — 6 files per commit, 200 KB each. Skipped
-  files are listed with explicit reasons.
+- **Blast radius** — a fixed nine-service map with hand-set session shares
+  and recovery times, matched to words in the code. It is the same map for
+  every repository.
+- **Deployment windows** — fixed thresholds (2 hours, 14 hours, the 02:00
+  slot, 5% → 25% → 100%). The plan is generated; nothing is deployed.
+- **Rollback plans** — a `git revert` command and templated recovery steps
+  per service. Nothing is executed.
+- **Risk debt** — hand-set increments and a fixed threshold.
+- **Author history** — seeded with five demo authors; real pushes are
+  added to it.
+- **The RL reward** — hand-written. The agent learns to agree with that
+  function, not with what happened in production. The training curves show
+  the learning works; they do not show the reward is right.
+- **Scenario 3's LLM answer** — scripted (§8), labelled so on screen, and
+  not evidence about any model.
+- **The simulator** — a few rules that stand in for the LLM when there is
+  no key. It is not a model.
+
+### Measured so far
+
+On 160 real functions from the CleanVul dataset (80 vulnerable, 80 fixed),
+with no LLM involved, the scanner reports a finding on 12 of the 80
+vulnerable functions and on 4 of the 80 fixed ones, and the scanner-only
+and RL-only setups let 85% and 86% of the vulnerable versions through. Of
+eight variants of the obfuscated-execution trick, the scanner misses one.
+Those functions are real fixes from real projects, many of them logic
+errors that no pattern can see — which is the reason an agent that reads
+the code is part of the design, and the reason its contribution has to be
+measured rather than assumed.
+The numbers and how to reproduce them are in `eval/README.md` and
+`eval/results/`.
+
+### Not measured yet
+
+- **How good the LLM's decisions are, and whether the two agents together
+  beat either alone.** The evaluation kit is built (`eval/run_eval.py`); it
+  needs an API key and human gold labels, and has not been run.
+- **Whether a misleading docstring fools the real model**
+  (`eval/fooled_llm.py`). Not run.
+- **Speed and cost with the real model.** The pipeline without the LLM
+  takes a few milliseconds; a Claude request takes seconds.
+
+### Limits of the prototype
+
+- Repository scan: 200 files of at most 120 KB each. Commit analysis: 6
+  files of at most 200 KB each. Skipped files are listed with the reason.
+- One analysis request carries at most 500,000 characters.
+- State is four JSON files and a single process: fine for one team trying
+  it, not for concurrent heavy use.
+- The scan runs inside the web request, so a 200-file repository takes a
+  few seconds plus GitHub's download time.
+- Auto-fix covers one-line fixes with a known replacement. Everything else
+  is a hint for a person.
 
 ---
 
@@ -1428,7 +1400,9 @@ Things that are **scoped down** (surfaced honestly in the UI):
 
 - **Claude** (Anthropic) — `claude-opus-5-5` via the `anthropic` Python SDK.
 - **GitHub REST API** — Device Flow, repos, commits, contents, pulls,
-  git/refs.
+  git/refs, deployments.
+- **OSV.dev** — open-source vulnerability advisories.
+- **CleanVul** — the dataset behind the evaluation kit.
 
 ### Libraries
 

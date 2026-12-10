@@ -15,7 +15,9 @@ export default defineConfig({
     allowedHosts: [".trycloudflare.com", ".localhost", "localhost", "127.0.0.1"],
     proxy: {
       "/api": {
-        target: "http://localhost:8000",
+        // 127.0.0.1, not localhost: on Windows "localhost" can resolve to IPv6 first,
+        // where the backend is not listening.
+        target: "http://127.0.0.1:8000",
         changeOrigin: true,
       },
     },

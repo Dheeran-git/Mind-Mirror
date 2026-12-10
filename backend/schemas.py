@@ -1,10 +1,43 @@
 """Pydantic request/response models for MindMirror API."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+# Upper bounds on what one request may carry. Generous for real files (a
+# 500,000-character source file is far beyond anything reviewable), small
+# enough that one request cannot tie the server up.
+MAX_CODE_CHARS = 500_000
+MAX_SARIF_CHARS = 5_000_000
+MAX_NAME_CHARS = 200
+
+_GITHUB_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+
+
+def _github_name(value: str) -> str:
+    """Owner and repository names end up inside GitHub API paths, so only the
+    characters GitHub itself allows are accepted: no slash, no "..", no query."""
+    value = value.strip()
+    if not _GITHUB_NAME.fullmatch(value) or value in {".", ".."}:
+        raise ValueError("not a valid GitHub owner or repository name")
+    return value
+
+
+def _repo_path(value: str) -> str:
+    """A file path inside a repository: relative, with no way back out of it."""
+    value = value.strip()
+    parts = value.split("/")
+    if (not value or len(value) > 1024 or value.startswith("/") or "\\" in value
+            or any(ch < " " for ch in value) or any(p in {"", ".", ".."} for p in parts)):
+        raise ValueError("not a valid file path inside the repository")
+    return value
+
+
+GithubName = Annotated[str, AfterValidator(_github_name)]
+RepoPath = Annotated[str, AfterValidator(_repo_path)]
 
 Action = Literal[
     "BLOCK_BUILD",
@@ -21,10 +54,10 @@ Severity = Literal["critical", "high", "medium", "low", "info"]
 
 
 class AnalyzeRequest(BaseModel):
-    code: str = Field(..., description="Source snippet being pushed")
-    author: str = Field("senior_dev", description="Developer username")
-    branch: str = Field("feature/demo", description="Git branch")
-    repo: str = Field("mindmirror/demo", description="Repository slug")
+    code: str = Field(..., max_length=MAX_CODE_CHARS, description="Source snippet being pushed")
+    author: str = Field("senior_dev", max_length=MAX_NAME_CHARS, description="Developer username")
+    branch: str = Field("feature/demo", max_length=MAX_NAME_CHARS, description="Git branch")
+    repo: str = Field("mindmirror/demo", max_length=MAX_NAME_CHARS, description="Repository slug")
     push_time: datetime | None = Field(
         None, description="ISO 8601. Defaults to now if omitted."
     )
@@ -32,16 +65,19 @@ class AnalyzeRequest(BaseModel):
         None, description="ISO 8601. Defaults to +8h from push_time if omitted."
     )
     scenario_id: str | None = Field(
-        None, description="Optional identifier for seeded demo scenarios"
+        None, max_length=MAX_NAME_CHARS, description="Optional identifier for seeded demo scenarios"
     )
     language: Literal["python", "javascript", "typescript", "auto"] = "auto"
+    path: str | None = Field(
+        None, max_length=1024, description="File path, when known: says what kind of file the code is"
+    )
 
 
 class SarifAnalyzeRequest(BaseModel):
-    sarif_json: str = Field(..., description="Raw SARIF 2.1.0 document as a string")
-    author: str = Field("senior_dev", description="Developer username")
-    branch: str = Field("feature/demo", description="Git branch")
-    repo: str = Field("mindmirror/demo", description="Repository slug")
+    sarif_json: str = Field(..., max_length=MAX_SARIF_CHARS, description="Raw SARIF 2.1.0 document as a string")
+    author: str = Field("senior_dev", max_length=MAX_NAME_CHARS, description="Developer username")
+    branch: str = Field("feature/demo", max_length=MAX_NAME_CHARS, description="Git branch")
+    repo: str = Field("mindmirror/demo", max_length=MAX_NAME_CHARS, description="Repository slug")
     push_time: datetime | None = Field(
         None, description="ISO 8601. Defaults to now if omitted."
     )
@@ -244,8 +280,8 @@ class GithubRepoSummary(BaseModel):
 
 
 class GithubAnalyzeCommitRequest(BaseModel):
-    owner: str
-    repo: str
+    owner: GithubName
+    repo: GithubName
 
 
 class GithubCommitFile(BaseModel):
@@ -283,14 +319,14 @@ class GithubDeploymentsResponse(BaseModel):
 
 
 class GithubAutofixPRRequest(BaseModel):
-    owner: str
-    repo: str
-    title: str
-    body: str
-    file: str
-    old_line: str
-    new_line: str
-    line: int | None = None
+    owner: GithubName
+    repo: GithubName
+    title: str = Field(..., min_length=1, max_length=300)
+    body: str = Field(..., max_length=20_000)
+    file: RepoPath
+    old_line: str = Field(..., max_length=5_000)
+    new_line: str = Field(..., max_length=5_000)
+    line: int | None = Field(None, ge=1, le=1_000_000)
 
 
 class GithubAutofixPRResponse(BaseModel):
@@ -327,9 +363,9 @@ class AIExploitationScanContext(BaseModel):
 
 
 class AIExploitationRequest(BaseModel):
-    owner: str
-    repo: str
-    prompt: str
+    owner: GithubName
+    repo: GithubName
+    prompt: str = Field(..., max_length=8_000)
     preset: str | None = None
     scan_context: AIExploitationScanContext | None = None
 

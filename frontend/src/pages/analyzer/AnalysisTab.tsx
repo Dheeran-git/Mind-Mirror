@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   AlertTriangle,
-  Bug,
   ExternalLink,
   FileText,
   GitCommit,
@@ -14,7 +13,9 @@ import {
 import { useAnalyzer } from "@/lib/analyzerStore";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
-import { DecisionBanner } from "@/components/analyzer/DecisionBanner";
+import { DecisionBanner, bannerPropsFor } from "@/components/analyzer/DecisionBanner";
+import { FindingsCard } from "@/components/analyzer/FindingsCard";
+import { llmLabel } from "@/components/analyzer/AgentPanel";
 import { RiskMeter } from "@/components/analyzer/RiskMeter";
 import { AgentPanel } from "@/components/analyzer/AgentPanel";
 import { DebatePanel } from "@/components/analyzer/DebatePanel";
@@ -231,14 +232,8 @@ function FileAnalysis({ file }: { file: GithubCommitFile }) {
   const [inspected, setInspected] = useState<GraphNode | null>(null);
 
   const activeLayersList = useMemo(() => Array.from(activeLayers), [activeLayers]);
-  const arbiterTurn = a.debate.transcript[2]?.argument ?? a.rl.reasoning;
-
   const secretsExposed = a.risk.exposed_secrets;
   const findingsCount = a.risk.vulnerabilities.length;
-  const topFindings = useMemo(
-    () => a.risk.vulnerabilities.slice(0, 5),
-    [a.risk.vulnerabilities]
-  );
 
   return (
     <div
@@ -267,12 +262,12 @@ function FileAnalysis({ file }: { file: GithubCommitFile }) {
             </Chip>
           )}
           <span className="text-[11px] font-mono text-ink-4 ml-auto">
-            {a.took_ms} ms · {a.llm_provider}
+            {a.took_ms} ms · {llmLabel(a.llm.model ?? a.llm_provider)}
           </span>
         </CardBody>
       </Card>
 
-      <DecisionBanner action={a.final_action} reasoning={arbiterTurn} />
+      <DecisionBanner {...bannerPropsFor(a)} />
 
       <Card>
         <CardHeader
@@ -315,44 +310,7 @@ function FileAnalysis({ file }: { file: GithubCommitFile }) {
         </CardBody>
       </Card>
 
-      {findingsCount > 0 && (
-        <Card>
-          <CardHeader
-            icon={<Bug className="w-4 h-4" strokeWidth={1.75} />}
-            title={`Findings (${findingsCount})`}
-            subtitle={findingsCount > 5 ? `Showing top 5 by severity` : undefined}
-          />
-          <CardBody className="pt-1">
-            <ul className="flex flex-col gap-2">
-              {topFindings.map((v) => (
-                <li
-                  key={v.id}
-                  className="rounded-lg border border-border p-3 flex items-start gap-3"
-                >
-                  <Chip tone={severityTone(v.severity)} dot>
-                    {v.severity}
-                  </Chip>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-ink-1">{v.title}</div>
-                    <div className="flex items-center gap-2 mt-0.5 text-[11px] text-ink-4 font-mono">
-                      <span>category · {v.category}</span>
-                      {v.line != null && <span>line {v.line}</span>}
-                    </div>
-                    {v.evidence && (
-                      <pre className="mt-1.5 text-[12px] font-mono text-ink-2 bg-surface-2 border border-border rounded px-2 py-1 overflow-x-auto scroll-tame whitespace-pre-wrap">
-                        {v.evidence}
-                      </pre>
-                    )}
-                    {v.fix_hint && (
-                      <div className="mt-1.5 text-[12px] text-ink-3">{v.fix_hint}</div>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </CardBody>
-        </Card>
-      )}
+      <FindingsCard findings={a.risk.vulnerabilities} />
 
       <AgentPanel rl={a.rl} llm={a.llm} provider={a.llm_provider} />
       <DebatePanel debate={a.debate} />

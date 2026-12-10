@@ -31,7 +31,7 @@ import { useAnalyzer } from "@/lib/analyzerStore";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
 import { Button } from "@/components/ui/Button";
-import type { RepoVisualization, SbomEntry, VizFinding } from "@/lib/github";
+import type { RepoVisualization, SbomEntry, ScaReport, VizFinding } from "@/lib/github";
 import { TabBusy, TabEmptyState, TabHeader } from "./shared";
 import { classifyFinding, cweLabel, severityTone, SEVERITY_RANK } from "./classify";
 
@@ -130,6 +130,9 @@ function buildBuckets(viz: RepoVisualization): Buckets {
           fixHint: f.fix_hint,
         });
       } else if (bucket === "sca") {
+        // The dependency report (viz.sca) covers manifests properly; the
+        // scanner's text matches are only used for responses without one.
+        if (viz.sca) continue;
         const pkg = extractPackage(f, n.lang);
         sca.push({
           key: baseKey,
@@ -192,8 +195,9 @@ function buildBuckets(viz: RepoVisualization): Buckets {
   return { issues, secrets, sca, iac };
 }
 
-function combinedSeverityDistribution(b: Buckets) {
+function combinedSeverityDistribution(b: Buckets, sca?: ScaReport) {
   const counts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const v of sca?.vulnerabilities ?? []) counts[v.severity] = (counts[v.severity] ?? 0) + 1;
   for (const i of b.issues) counts[i.severity] = (counts[i.severity] ?? 0) + 1;
   for (const s of b.secrets) {
     const sev = s.confidence === "high" ? "high" : s.confidence === "medium" ? "medium" : "low";
@@ -217,16 +221,20 @@ export function SecurityReportTab() {
     () => (viz ? buildBuckets(viz) : { issues: [], secrets: [], sca: [], iac: [] }),
     [viz]
   );
-  const dist = useMemo(() => combinedSeverityDistribution(buckets), [buckets]);
+  const sca = viz?.sca;
+  const scaCount = sca ? sca.vulnerabilities.length : buckets.sca.length;
+  const dist = useMemo(() => combinedSeverityDistribution(buckets, sca), [buckets, sca]);
+  const totalFindings =
+    buckets.issues.length + buckets.secrets.length + buckets.iac.length + scaCount;
 
   const byType = useMemo(
     () => [
       { name: "Security", value: buckets.issues.length, fill: "#d0342c" },
       { name: "IAC", value: buckets.iac.length, fill: "#f67e0e" },
       { name: "Secrets", value: buckets.secrets.length, fill: "#d4a017" },
-      { name: "SCA", value: buckets.sca.length, fill: "#2c6ed0" },
+      { name: "Dependencies", value: scaCount, fill: "#2c6ed0" },
     ],
-    [buckets]
+    [buckets, scaCount]
   );
 
   const sbom = viz?.sbom ?? [];
@@ -250,7 +258,7 @@ export function SecurityReportTab() {
       <TabHeader
         kicker="Security report"
         title={`Security report · ${repo.full_name}`}
-        subtitle="Scope is the entire default branch — every code file MindMirror could scan, not just the latest commit. No fabricated advisories."
+        subtitle="Scope is the entire default branch: every file MindMirror could scan, not just the latest commit. Code findings come from the scanner; dependency findings come from a vulnerability database."
         right={
           <a
             href={repo.html_url}
@@ -350,9 +358,9 @@ export function SecurityReportTab() {
           tone={buckets.secrets.length > 0 ? "warning" : "neutral"}
         />
         <BigCount
-          label="SCA Vulns"
-          value={buckets.sca.length}
-          tone={buckets.sca.length > 0 ? "warning" : "neutral"}
+          label="Dependency Vulns"
+          value={scaCount}
+          tone={scaCount > 0 ? "warning" : "neutral"}
         />
         <BigCount
           label="SBOM packages"
@@ -366,7 +374,7 @@ export function SecurityReportTab() {
           <CardHeader
             icon={<Shield className="w-4 h-4" strokeWidth={1.75} />}
             title="Severity distribution"
-            subtitle={`Across ${buckets.issues.length + buckets.secrets.length + buckets.sca.length + buckets.iac.length} finding${buckets.issues.length + buckets.secrets.length + buckets.sca.length + buckets.iac.length === 1 ? "" : "s"}`}
+            subtitle={`Across ${totalFindings} finding${totalFindings === 1 ? "" : "s"}`}
           />
           <CardBody className="pt-1">
             {dist.length === 0 ? (
@@ -412,7 +420,7 @@ export function SecurityReportTab() {
           <CardHeader
             icon={<ShieldAlert className="w-4 h-4" strokeWidth={1.75} />}
             title="Issues by type"
-            subtitle="Real counts — IAC scanning is not yet enabled"
+            subtitle="Counts from this scan: code, infrastructure files, secrets and dependencies"
           />
           <CardBody className="pt-1">
             <ResponsiveContainer width="100%" height={260}>
@@ -444,7 +452,7 @@ export function SecurityReportTab() {
       <IACTable iac={buckets.iac} />
 
       <SecretsTable secrets={buckets.secrets} />
-      <SCATable sca={buckets.sca} />
+      {sca ? <DependencyTable report={sca} /> : <SCATable sca={buckets.sca} />}
       <SBOMTable sbom={sbom} />
     </motion.div>
   );
@@ -661,6 +669,137 @@ function SecretsTable({ secrets }: { secrets: SecretRow[] }) {
             </tbody>
           </table>
         )}
+      </CardBody>
+    </Card>
+  );
+}
+
+const DEP_PAGE = 25;
+
+/** Known vulnerabilities in the repository's declared dependencies. */
+function DependencyTable({ report }: { report: ScaReport }) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = report.vulnerabilities;
+  const shown = expanded ? rows : rows.slice(0, DEP_PAGE);
+  const checked = `${report.packages_checked} of ${report.packages_total} declared package${
+    report.packages_total === 1 ? "" : "s"
+  } checked`;
+
+  return (
+    <Card>
+      <CardHeader
+        icon={<Package className="w-4 h-4" strokeWidth={1.75} />}
+        title={`Dependency vulnerabilities (${rows.length})`}
+        subtitle={
+          rows.length > 0
+            ? `${report.vulnerable_packages} package${report.vulnerable_packages === 1 ? "" : "s"} with known vulnerabilities · ${checked}`
+            : `No known vulnerabilities in the declared versions · ${checked}`
+        }
+        right={
+          <Chip tone={report.online ? "success" : "neutral"} dot>
+            {report.online ? "live: OSV.dev" : "offline snapshot"}
+          </Chip>
+        }
+      />
+      <CardBody className="pt-1 overflow-x-auto">
+        {!report.online && (
+          <div className="mb-3 flex items-start gap-2 rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px] leading-[1.5] text-ink-3">
+            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
+            <div>
+              {report.error ?? "The live database was not used."} Results come from the{" "}
+              {report.source_label.charAt(0).toLowerCase() + report.source_label.slice(1)}, so a
+              package missing here is not in the snapshot rather than known to be safe.
+            </div>
+          </div>
+        )}
+        {rows.length === 0 ? (
+          <div className="py-6 text-center text-[13px] text-ink-3">
+            {report.packages_total === 0
+              ? "No dependency manifests were found in the scanned files."
+              : "Nothing to report for the versions these manifests declare."}
+          </div>
+        ) : (
+          <>
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="text-[11px] uppercase tracking-wider text-ink-3 font-medium border-b border-border">
+                  <th className="text-left py-2 pr-4 font-medium">Package</th>
+                  <th className="text-left py-2 px-3 font-medium">Version</th>
+                  <th className="text-left py-2 px-3 font-medium">Advisory</th>
+                  <th className="text-left py-2 px-3 font-medium">Severity</th>
+                  <th className="text-left py-2 px-3 font-medium">Fixed in</th>
+                  <th className="text-left py-2 pl-3 font-medium">Declared in</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((v) => (
+                  <tr
+                    key={`${v.ecosystem}:${v.package}:${v.version}:${v.id}`}
+                    className="border-b border-border/60 align-top"
+                  >
+                    <td className="py-2.5 pr-4">
+                      <div className="text-ink-1 font-medium break-all">{v.package}</div>
+                      <div className="text-[11px] text-ink-4 uppercase tracking-wider">{v.ecosystem}</div>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-[12px] text-ink-2 whitespace-nowrap">
+                      {v.version}
+                      {!v.pinned && (
+                        <div
+                          className="text-[11px] text-ink-4 font-sans"
+                          title="The manifest declares a range; the lowest version it allows was checked."
+                        >
+                          from {v.declared}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 max-w-[380px]">
+                      <a
+                        href={v.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[12px] text-amber-700 hover:underline inline-flex items-center gap-1"
+                      >
+                        {v.id}
+                        <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+                      </a>
+                      <div className="text-ink-2 text-[12px] leading-[1.45] mt-0.5">{v.summary}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <Chip tone={severityTone(v.severity)} dot>
+                        {v.severity.toUpperCase()}
+                      </Chip>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-[12px] text-ink-2 whitespace-nowrap">
+                      {v.fixed_in ?? <span className="font-sans text-ink-4">no fix released</span>}
+                    </td>
+                    <td className="py-2.5 pl-3 text-ink-3 font-mono text-[12px] break-all">{v.source}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {rows.length > DEP_PAGE && (
+              <div className="flex justify-center mt-3">
+                <button
+                  onClick={() => setExpanded((x) => !x)}
+                  className="text-[12px] text-amber-700 hover:underline"
+                >
+                  {expanded ? `Collapse to first ${DEP_PAGE}` : `Show all ${rows.length}`}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+        <div className="mt-3 text-[11px] text-ink-4 leading-[1.55] flex items-start gap-2">
+          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
+          <div>
+            Source: {report.source_label}. Versions are read from manifests, not lockfiles: a
+            range such as <code className="font-mono">^4.17.15</code> is checked at the lowest
+            version it allows, so the installed version may already be newer.
+            {report.packages_unversioned > 0 &&
+              ` ${report.packages_unversioned} package${report.packages_unversioned === 1 ? " declares" : "s declare"} no usable version and could not be checked.`}
+            {report.truncated && " The advisory list was cut short; the full set is larger."}
+          </div>
+        </div>
       </CardBody>
     </Card>
   );
@@ -944,8 +1083,8 @@ function SBOMTable({ sbom }: { sbom: SbomEntry[] }) {
               <div>
                 Top-level packages parsed from manifests in the scanned files (npm · pypi · go ·
                 rubygems · maven · packagist · crates). Transitive dependencies aren't expanded —
-                that would require resolving each lockfile. CVE matching for SBOM packages is on
-                the SCA table above for the patterns the risk engine recognises.
+                that would require resolving each lockfile. Known vulnerabilities in these
+                packages are listed in the dependency table above.
               </div>
             </div>
           </>

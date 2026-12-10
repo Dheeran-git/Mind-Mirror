@@ -42,33 +42,6 @@
   }
   .scroll-tame::-webkit-scrollbar-thumb:hover { background: var(--dds-border-strong); }
 
-  /* Reactflow theming */
-  .react-flow__attribution { display: none !important; }
-  .react-flow__pane { background: transparent; }
-  .react-flow__edge-path { transition: stroke 220ms var(--dds-ease-out); }
-  .react-flow__handle {
-    background: var(--dds-border-strong);
-    width: 7px;
-    height: 7px;
-    border: 1.5px solid var(--dds-surface);
-  }
-  .react-flow__controls {
-    box-shadow: var(--dds-shadow-sm);
-    border-radius: 10px;
-    border: 1px solid var(--dds-border);
-    background: var(--dds-surface);
-    overflow: hidden;
-  }
-  .react-flow__controls-button {
-    background: var(--dds-surface);
-    border-bottom: 1px solid var(--dds-border);
-    color: var(--dds-ink-2);
-    width: 28px;
-    height: 28px;
-  }
-  .react-flow__controls-button:hover { background: var(--dds-surface-2); }
-  .react-flow__controls-button svg { fill: currentColor; }
-
   /* Grid texture for marketing sections */
   .texture-grid {
     background-image:
@@ -84,10 +57,67 @@
   .tabular { font-variant-numeric: tabular-nums; }
 }
 
+/* Reactflow theming. Kept outside @layer: Tailwind removes layered rules
+   whose class names never appear in our own source, and these belong to the
+   library's markup. */
+.react-flow__attribution { display: none !important; }
+.react-flow__pane { background: transparent; }
+.react-flow__edge-path { transition: stroke 220ms var(--dds-ease-out); }
+.react-flow__handle {
+  background: var(--dds-border-strong);
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--dds-surface);
+}
+.react-flow__controls {
+  box-shadow: var(--dds-shadow-sm);
+  border-radius: 10px;
+  border: 1px solid var(--dds-border);
+  background: var(--dds-surface);
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background: var(--dds-surface);
+  border-bottom: 1px solid var(--dds-border);
+  color: var(--dds-ink-2);
+  width: 28px;
+  height: 28px;
+  box-sizing: border-box;
+}
+.react-flow__controls-button:hover { background: var(--dds-surface-2); }
+.react-flow__controls-button svg { fill: currentColor; }
+
+.react-flow__edge-textbg { fill: var(--dds-surface); }
+.react-flow__edge-text { fill: var(--dds-ink-3); }
+
 /* Respect reduced motion */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* Repository architecture map: edges never take the pointer, and the tiles a
+   hovered file is connected to are outlined in the colour of their edge. */
+.mm-repo-map .react-flow__edge {
+  pointer-events: none;
+}
+.mm-repo-map .react-flow__node-file {
+  transition: opacity 120ms ease-out;
+}
+.mm-repo-map .react-flow__node-file.mm-dim {
+  opacity: 0.4;
+}
+.mm-repo-map .react-flow__node-file.mm-self > div {
+  outline: 2px solid var(--dds-ink-1);
+  outline-offset: 1px;
+}
+.mm-repo-map .react-flow__node-file.mm-imports > div {
+  outline: 2px solid #2c6ed0;
+  outline-offset: 1px;
+}
+.mm-repo-map .react-flow__node-file.mm-imported-by > div {
+  outline: 2px solid #f67e0e;
+  outline-offset: 1px;
 }

@@ -1,3 +1,4 @@
+import { describeHttpError, request } from "./httpError";
 import type { AnalyzeResponse } from "./types";
 
 const TOKEN_KEY = "mindmirror.gh.token";
@@ -167,6 +168,116 @@ export interface SbomEntry {
   source: string;
 }
 
+// --- Code quality (backend/engines/code_quality.py) ---
+
+export interface QualityFunction {
+  path: string;
+  name: string;
+  line: number;
+  end_line: number;
+  length: number;
+  complexity: number;
+  max_nesting: number;
+  params: number;
+}
+
+export interface QualityAntipattern {
+  path: string;
+  id: string;
+  title: string;
+  severity: "high" | "medium" | "low";
+  line: number;
+  evidence: string;
+  hint: string;
+}
+
+export interface QualityDuplicate {
+  /** Significant lines in the repeated block. */
+  lines: number;
+  occurrences: Array<{ path: string; start: number; end: number }>;
+  preview: string;
+}
+
+export interface QualityFile {
+  lang: string;
+  /** True when measured from a real parse; false when estimated from text. */
+  exact: boolean;
+  sloc: number;
+  functions: number;
+  complexity_max: number;
+  complexity_avg: number;
+  docstring_pct: number | null;
+  antipatterns: number;
+  duplication_pct: number;
+  score: number;
+  grade: string;
+}
+
+export interface QualityReport {
+  summary: {
+    files_analyzed: number;
+    functions: number;
+    sloc: number;
+    comment_ratio: number;
+    complexity: {
+      avg: number;
+      max: number;
+      distribution: { low: number; moderate: number; high: number; very_high: number };
+    };
+    docstrings: { documented: number; total: number; pct: number | null };
+    antipatterns: {
+      total: number;
+      by_severity: Record<string, number>;
+      by_id: Array<{ id: string; title: string; severity: string; count: number }>;
+    };
+    duplication: { pct: number; duplicated_lines: number; total_lines: number; blocks: number };
+    maintainability: { score: number; grade: string };
+    exact_files: number;
+    estimated_files: number;
+  };
+  files: Record<string, QualityFile>;
+  hotspots: QualityFunction[];
+  antipatterns: QualityAntipattern[];
+  duplicates: QualityDuplicate[];
+}
+
+/** One known vulnerability in one declared dependency. */
+export interface ScaVulnerability {
+  /** CVE id when there is one, otherwise the advisory database's own id. */
+  id: string;
+  aliases: string[];
+  package: string;
+  ecosystem: string;
+  /** The version that was checked: the lowest one the declaration allows. */
+  version: string;
+  /** The version text as written in the manifest. */
+  declared: string;
+  /** True when the manifest names exactly one version. */
+  pinned: boolean;
+  source: string;
+  summary: string;
+  severity: "critical" | "high" | "medium" | "low";
+  fixed_in: string | null;
+  url: string;
+}
+
+export interface ScaReport {
+  source: "osv.dev" | "bundled";
+  source_label: string;
+  online: boolean;
+  /** Why the live database was not used, when it was not. */
+  error: string | null;
+  truncated: boolean;
+  packages_total: number;
+  packages_checked: number;
+  packages_unversioned: number;
+  vulnerable_packages: number;
+  vulnerabilities: ScaVulnerability[];
+  by_severity: Record<string, number>;
+  snapshot: { date: string; advisories: number; packages: number };
+  took_ms: number;
+}
+
 export interface RepoVisualization {
   repo: string;
   branch: string;
@@ -180,12 +291,16 @@ export interface RepoVisualization {
   nodes: VizNode[];
   edges: VizEdge[];
   sbom: SbomEntry[];
+  /** Known vulnerabilities in the SBOM's packages. */
+  sca?: ScaReport;
+  /** Complexity, documentation, antipatterns and duplication. */
+  quality?: QualityReport | null;
 }
 
 // --- Fetch helpers ---
 
 async function postJSON<T>(path: string, body: unknown, token?: string): Promise<T> {
-  const res = await fetch(path, {
+  const res = await request(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -197,7 +312,7 @@ async function postJSON<T>(path: string, body: unknown, token?: string): Promise
 }
 
 async function getJSON<T>(path: string, token?: string): Promise<T> {
-  const res = await fetch(path, {
+  const res = await request(path, {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   return handle<T>(res);
@@ -205,7 +320,7 @@ async function getJSON<T>(path: string, token?: string): Promise<T> {
 
 async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText);
+    const text = await res.text().catch(() => "");
     let payload: unknown = null;
     try {
       const parsed = JSON.parse(text);
@@ -216,7 +331,7 @@ async function handle<T>(res: Response): Promise<T> {
     } catch {
       /* not JSON — leave payload null */
     }
-    const err = new Error(`${res.status} ${text}`) as Error & {
+    const err = new Error(describeHttpError(res.status, res.statusText, text)) as Error & {
       status: number;
       payload: unknown;
     };

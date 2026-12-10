@@ -15,7 +15,7 @@ const FEATURES = [
   {
     icon: Sparkles,
     title: "Dual-agent architecture",
-    body: "A deterministic RL-style rule agent and a contextual LLM agent. Fast and right; slow and explainable. Both, always.",
+    body: "A Q-learning agent that sees only the scanner's numbers, and an LLM agent that reads the code itself. Two independent views of every push.",
   },
   {
     icon: MessageSquare,

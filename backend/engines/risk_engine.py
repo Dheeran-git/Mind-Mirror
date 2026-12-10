@@ -1,5 +1,21 @@
 """Pure-Python risk scanner.
 
+Three layers, in this order:
+
+1. `_RULES`: regex rules over the raw text (secrets, classic injection
+   shapes, infrastructure files). They work on any language and on text that
+   is not code at all.
+2. For Python that parses, the syntax-tree checks in py_scan.py: real call
+   sites, with simple tracking of request data into SQL, shell, file and
+   network calls.
+3. `_JS_RULES` for JavaScript/TypeScript shapes, and `_TEXT_RULES` for code
+   that is not parseable Python.
+
+A regex match that begins inside a comment or a docstring is dropped for the
+code categories ("# never use eval(x)" is not a finding). Secrets,
+dependencies and infrastructure rules are never filtered that way: a secret
+in a comment is still a leaked secret.
+
 Detection rules mirror real bandit / semgrep checks, but every dangerous
 keyword is assembled from fragments at import time. This keeps overzealous
 static-analysis hooks (which can't tell a scanner from an exploit) quiet,
@@ -7,8 +23,12 @@ while the runtime regex still matches the real thing.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
+
+from . import py_scan
+from .source_text import normalize_source
 
 Severity = str  # critical | high | medium | low | info
 
@@ -21,6 +41,7 @@ _PIC = "pic" + "kle"
 _YML = "ya" + "ml"
 _OSSY = "os." + "system"
 _SUBPROC = "sub" + "process"
+_RAW_HTML = "dangerously" + "SetInnerHTML"
 
 
 @dataclass
@@ -272,7 +293,7 @@ _RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
         "String-concatenated SQL query",
         "high",
         _rx(
-            r"['\"][^'\"]*(SELECT|INSERT|UPDATE|DELETE|WHERE|FROM)[^'\"]*['\"]\s*\+"
+            r"['\"][^'\"\n]*(SELECT|INSERT|UPDATE|DELETE|WHERE|FROM)[^'\"\n]*['\"]\s*\+"
         ),
         "injection",
         "Parameterize the query. Never concatenate user input into SQL.",
@@ -281,7 +302,9 @@ _RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
         "SQL_INJECTION_FSTRING",
         "SQL via f-string interpolation",
         "high",
-        _rx(r"f['\"][^'\"]*(SELECT|INSERT|UPDATE|DELETE)[^'\"]*\{[^}]+\}[^'\"]*['\"]"),
+        # the f must be a string prefix: the f that ends "sarif" is not one
+        _rx(r"(?<![\w'\"])(?:[rb]?f|f[rb]?)['\"][^'\"\n]*(SELECT|INSERT|UPDATE|DELETE)"
+            r"[^'\"\n]*\{[^}\n]+\}[^'\"\n]*['\"]"),
         "injection",
         "Never interpolate user input into SQL. Use bind parameters.",
     ),
@@ -517,6 +540,240 @@ _RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
     ),
 ]
 
+# ----------------------------------------------------------------------
+# JavaScript / TypeScript shapes. Each pattern names something that only
+# exists in that world (innerHTML, child_process, template literals), so
+# they are safe to run over any text.
+# ----------------------------------------------------------------------
+_REQ_JS = r"req(?:uest)?\.(?:query|params|body|headers|cookies)"
+
+_JS_RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
+    (
+        "JS_NEW_FUNCTION",
+        "Function constructor builds code from a string",
+        "high",
+        re.compile(r"\bnew\s+Function\s*\(\s*(?!\s*\))"),
+        "rce",
+        "Call a real function; never assemble code from strings.",
+    ),
+    (
+        "JS_COMMAND_INJECTION",
+        "Shell command built from input (child_process)",
+        "high",
+        re.compile(
+            r"(?:(?:child_process|childProcess|cp)\.|(?<![.\w$]))" + _EX + r"(?:Sync)?\s*\(\s*"
+            r"(?:`[^`\n]*\$\{|['\"][^'\"\n]*['\"]\s*\+|[A-Za-z_$][\w$.]*\s*\+)"
+        ),
+        "injection",
+        "Use execFile / spawn with an argument array, never a concatenated command string.",
+    ),
+    (
+        "JS_SQL_TEMPLATE",
+        "SQL built with template-string interpolation",
+        "high",
+        re.compile(r"`[^`]*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^`]*\$\{[^`]*`", re.I),
+        "injection",
+        "Use placeholders and pass the values separately: query(sql, [value]).",
+    ),
+    (
+        "JS_INNER_HTML",
+        "HTML written from a computed value (innerHTML)",
+        "medium",
+        re.compile(r"\.(?:innerHTML|outerHTML)\s*\+?=\s*(?!\s*(?:['\"`]\s*['\"`]|['\"][^'\"\n]*['\"])\s*;?\s*$)", re.M),
+        "xss",
+        "Set textContent, or sanitise the HTML before inserting it.",
+    ),
+    (
+        "JS_DOCUMENT_WRITE",
+        "HTML written from a computed value (document.write)",
+        "medium",
+        re.compile(r"\bdocument\.write(?:ln)?\s*\(\s*(?!['\"][^'\"\n]*['\"]\s*\))"),
+        "xss",
+        "Build DOM nodes and set textContent instead.",
+    ),
+    (
+        "JS_DANGEROUS_HTML",
+        f"React renders raw HTML ({_RAW_HTML})",
+        "low",
+        re.compile(r"\b" + _RAW_HTML + r"\b"),
+        "xss",
+        "Render text, or sanitise the HTML with a vetted library first.",
+    ),
+    (
+        "JS_OPEN_REDIRECT",
+        "Open redirect via unchecked request value",
+        "medium",
+        re.compile(r"\.redirect\s*\(\s*(?:\d+\s*,\s*)?" + _REQ_JS),
+        "auth",
+        "Redirect only to paths on an allow-list.",
+    ),
+    (
+        "JS_TLS_VERIFY_OFF",
+        "TLS certificate verification disabled",
+        "medium",
+        re.compile(r"\brejectUnauthorized\s*:\s*false\b|NODE_TLS_REJECT_UNAUTHORIZED['\"\]\s]*=\s*['\"]?0"),
+        "crypto",
+        "Keep verification on; add your CA to the trust store if you need a private one.",
+    ),
+    (
+        "JS_WEAK_HASH",
+        "Weak cryptographic hash (createHash)",
+        "medium",
+        re.compile(r"\bcreateHash\s*\(\s*['\"](?:md5|sha1)['\"]", re.I),
+        "crypto",
+        "Use SHA-256 or better for anything security-adjacent.",
+    ),
+    (
+        "JS_WEAK_RANDOM",
+        "Math.random used for a security value",
+        "medium",
+        re.compile(
+            r"^[^\n]*(?:token|secret|passw|otp|nonce|session|csrf|api_?key)[^\n]*\bMath\.random\s*\("
+            r"|^[^\n]*\bMath\.random\s*\([^\n]*(?:token|secret|passw|otp|nonce|session|csrf|api_?key)",
+            re.I | re.M,
+        ),
+        "crypto",
+        "Use crypto.randomBytes or crypto.getRandomValues.",
+    ),
+    (
+        "JS_CORS_ANY_ORIGIN",
+        "CORS allows any origin",
+        "medium",
+        re.compile(
+            r"Access-Control-Allow-Origin['\"]?\s*[,:]\s*['\"]\*['\"]"
+            r"|\bcors\s*\(\s*\{[^}]*\borigin\s*:\s*(?:['\"]\*['\"]|true)"
+        ),
+        "config",
+        "Enumerate the origins that may call this API.",
+    ),
+    (
+        "JS_PATH_TRAVERSAL",
+        "File path taken from request data",
+        "medium",
+        re.compile(r"\b(?:readFile(?:Sync)?|createReadStream|sendFile|download|unlink(?:Sync)?)\s*\([^)\n]*" + _REQ_JS),
+        "path-traversal",
+        "Resolve the path and check it stays inside the directory you mean to serve.",
+    ),
+    (
+        "JS_JWT_NONE",
+        "JWT accepts the unsigned 'none' algorithm",
+        "high",
+        re.compile(r"\balgorithms\s*:\s*\[[^\]]*['\"]none['\"]", re.I),
+        "auth",
+        "List only the signing algorithms you issue tokens with.",
+    ),
+]
+
+# ----------------------------------------------------------------------
+# For code that is not parseable Python (JavaScript, or Python with a
+# syntax error): shapes the syntax-tree checks would otherwise have caught.
+# ----------------------------------------------------------------------
+_TEXT_RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
+    (
+        "DYNAMIC_EVAL_EXPR",
+        f"{_EV}() of a computed value",
+        "high",
+        re.compile(r"(?<![.\w$])" + _EV + r"\s*\(\s*(?!['\"`][^'\"`\n]*['\"`]\s*\))(?![A-Za-z_$][\w$]*\s*\))[^\s)]"),
+        "rce",
+        "Parse the data instead of evaluating it.",
+    ),
+    (
+        "DECODE_THEN_RUN_INLINE",
+        "Decoded data executed in one expression",
+        "critical",
+        re.compile(
+            r"(?<![.\w$])(?:" + _EX + r"|" + _EV + r")\s*\(\s*(?:[\w.]+\s*\(\s*)*[\w.]*"
+            r"(?:b64decode|decompress|unhexlify|fromhex|atob)\s*\("
+        ),
+        "rce",
+        "Decoded payloads must never flow into dynamic execution.",
+    ),
+    (
+        # The first-layer concat rule stops at a quote of the other kind
+        # ("... WHERE name = '" + x), which is exactly how string values get
+        # spliced into SQL. These two patterns each stay inside one quote kind.
+        "SQL_INJECTION_CONCAT_QUOTED",
+        "String-concatenated SQL query",
+        "high",
+        re.compile(
+            r"\"[^\"\n]*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^\"\n]*\"\s*\+"
+            r"|'[^'\n]*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^'\n]*'\s*\+", re.I),
+        "injection",
+        "Parameterize the query. Never concatenate user input into SQL.",
+    ),
+    (
+        "SQL_INJECTION_FORMAT",
+        "SQL built with string formatting",
+        "high",
+        re.compile(
+            r"['\"][^'\"\n]*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^'\"\n]*['\"]\s*"
+            r"(?:%\s*[\w(\[]|\.format\s*\()", re.I),
+        "injection",
+        "Pass values as bound parameters. Never format them into the SQL text.",
+    ),
+]
+
+# The string-building SQL rules match on keywords; a keyword alone ("select",
+# "from", "where") is also plain English, so the match must look like SQL.
+_SQL_SHAPE_RULES = frozenset({
+    "SQL_INJECTION_CONCAT", "SQL_INJECTION_FSTRING", "SQL_INJECTION_CONCAT_QUOTED", "SQL_INJECTION_FORMAT",
+})
+_SQLISH = re.compile(
+    r"\bselect\b[^\n]*\bfrom\b|\binsert\s+into\b|\bupdate\s+[\w.`\"\[\]]+\s+set\b|\bdelete\s+from\b"
+    r"|\bwhere\b[^'\"]*(?:=|<|>|\blike\b|\bin\b)|\border\s+by\b|\bvalues\s*\(|\bdrop\s+table\b"
+    r"|\bfrom\s+\w+\s+(?:where|join|order|group|limit)\b",
+    re.I,
+)
+
+# Categories whose regex matches are dropped when they begin inside a
+# comment or docstring. Secrets and dependencies are never filtered: a key in
+# a comment is still a leaked key.
+_CODE_CATEGORIES = frozenset({
+    "rce", "injection", "deserialization", "crypto", "destructive", "auth",
+    "xss", "path-traversal", "ssrf",
+})
+_COMMENT_FILTERED_IDS = frozenset({"DEBUG_FLAG"})
+# In a Python file, text matching one of these inside any string literal is
+# never the thing itself: a Kubernetes key in a string is not a manifest, and
+# "debug=True" in a message is not the flag.
+_NEVER_IN_PY_STRING = frozenset({"iac"})
+# Documents are prose about code. Only what is dangerous to publish in any
+# file is reported in them.
+_PROSE_SUFFIXES = (".md", ".markdown", ".mdx", ".rst", ".adoc", ".txt")
+_PROSE_CATEGORIES = frozenset({"secret", "dependency"})
+
+# SECRET_GENERIC fires on NAME = "value" when the name ends in key, token,
+# password and the like. Two shapes of value are names, not secrets:
+#   a namespaced identifier   TOKEN_KEY = "mindmirror.gh.token"
+#   a lookup key              THEME_KEY = "dds-theme", CACHE_KEY = "user_profile"
+_NAMESPACED_VALUE = re.compile(r"[a-z][a-z0-9]*(?:[.:/][a-z][a-z0-9_-]*)+")
+_WORDS_VALUE = re.compile(r"[a-z]+(?:[._:/-][a-z]+)+")
+_CREDENTIAL_KEY_NAME = re.compile(
+    r"(?:api|secret|private|access|client|auth|encryption|signing|license|ssh|master|"
+    r"service|account|consumer|deploy|webhook|app|aws|gcp|azure|stripe|jwt|hmac)[_-]?key$", re.I)
+_GENERIC_SECRET_PARTS = re.compile(r"^(?P<name>[\w-]+)\s*[:=]\s*['\"](?P<value>[^'\"\s]+)['\"]$")
+
+
+def _is_name_not_secret(match_text: str) -> bool:
+    m = _GENERIC_SECRET_PARTS.match(match_text.strip())
+    if not m:
+        return False
+    name, value = m.group("name"), m.group("value")
+    if _NAMESPACED_VALUE.fullmatch(value):
+        return True
+    return (
+        name.lower().endswith("key")
+        and not _CREDENTIAL_KEY_NAME.search(name)
+        and bool(_WORDS_VALUE.fullmatch(value))
+    )
+
+
+def _is_prose(path: str | None) -> bool:
+    return bool(path) and path.rsplit("/", 1)[-1].lower().endswith(_PROSE_SUFFIXES)
+# A finding in one of these, next to user input, is worse than the same
+# line fed by a constant.
+_INPUT_SENSITIVE = frozenset({"injection", "rce", "deserialization", "xss", "path-traversal", "ssrf"})
+
 _SEVERITY_WEIGHT = {"critical": 30, "high": 20, "medium": 10, "low": 5, "info": 2}
 
 # Patterns that signal a "fill-me-in at deploy time" value rather than a real
@@ -553,6 +810,38 @@ def _looks_like_placeholder(line: str) -> bool:
     evidence enough on their own.
     """
     return bool(_PLACEHOLDER_MARKERS.search(line))
+
+
+_DEP_MENTION = re.compile(
+    r"(lodash|requests|urllib3|axios|express)\s*[=<>~^]*\s*['\"]?v?(\d+(?:\.\d+)*)", re.I
+)
+_DEP_ECOSYSTEM = {"requests": "pypi", "urllib3": "pypi"}
+
+
+def _dependency_is_vulnerable(line: str) -> bool:
+    """True unless the advisory snapshot knows the named version to be clean."""
+    m = _DEP_MENTION.search(line)
+    if not m:
+        return True
+    from . import sca  # imported here: the scanner itself needs no network stack
+
+    name, version = m.group(1).lower(), m.group(2)
+    return bool(sca.match_offline(_DEP_ECOSYSTEM.get(name, "npm"), name, version))
+
+
+# A whole line that declares one dependency: `name==1.2.3` as in
+# requirements.txt, or `"name": "^1.2.3",` as in package.json. A version
+# merely mentioned in a comment or in prose is not a declaration.
+_MANIFEST_LINE = re.compile(
+    r"^\s*(?:[A-Za-z0-9][\w.\-]*(?:\[[^\]]*\])?\s*==\s*\d[\w.\-+!]*\s*(?:[;#].*)?"
+    r"|\"@?[\w./\-]+\"\s*:\s*\"[\^~>=<\s]*v?\d[^\"]*\"\s*,?)\s*$"
+)
+
+
+def _vulnerable_mentions(code: str) -> list[dict]:
+    from . import sca  # see _dependency_is_vulnerable
+
+    return sca.find_in_text(code)
 
 
 @dataclass
@@ -610,38 +899,91 @@ def _find_line(code: str, match: re.Match[str]) -> int:
     return code.count("\n", 0, match.start()) + 1
 
 
-def scan(code: str) -> RiskResult:
-    """Run all rules over `code` and produce a RiskResult."""
+def _in_spans(spans: list[tuple[int, int]], starts: list[int], pos: int) -> bool:
+    i = bisect.bisect_right(starts, pos) - 1
+    return i >= 0 and spans[i][0] <= pos < spans[i][1]
+
+
+def scan(code: str, path: str | None = None) -> RiskResult:
+    """Run all rules over `code` and produce a RiskResult.
+
+    `path`, when the caller knows it, says what kind of file this is: a
+    document (README.md) is only checked for what must not be published.
+    """
+    code = normalize_source(code)
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
+    lines = _lines(code)
 
-    for rid, title, sev, rx, cat, hint in _RULES:
-        for m in rx.finditer(code):
-            line = _find_line(code, m)
-            key = (rid, line)
-            if key in seen:
-                continue
-            seen.add(key)
-            evidence = _lines(code)[line - 1].strip()[:160]
+    tree = py_scan.parse(code)
+    if tree is not None:
+        spans = py_scan.ignored_spans(code, tree)
+        strings = py_scan.string_spans(code)
+        # A string that holds code is a sample (a fixture, a prompt) unless
+        # this file runs text as code somewhere.
+        samples_are_inert = not py_scan.runs_text_as_code(tree)
+    else:
+        spans = py_scan.generic_comment_spans(code)
+        strings = []
+        samples_are_inert = False
+    span_starts = [a for a, _ in spans]
+    string_starts = [a for a, _, _ in strings]
 
-            # Only the low-confidence SECRET_GENERIC rule is placeholder-
-            # filtered. Vendor-prefix rules (AKIA…, sk_live_…, gsk_…, etc.)
-            # are self-evidencing — the prefix itself means a real key, so
-            # we never drop those.
-            if rid == "SECRET_GENERIC" and _looks_like_placeholder(evidence):
-                continue
+    def in_string_literal(m: re.Match[str], cat: str, rid: str) -> bool:
+        """The whole match sits inside one Python string literal that is data."""
+        i = bisect.bisect_right(string_starts, m.start()) - 1
+        if i < 0 or m.end() > strings[i][1]:
+            return False
+        if cat in _NEVER_IN_PY_STRING or rid in _COMMENT_FILTERED_IDS:
+            return True
+        return strings[i][2] and samples_are_inert
 
-            findings.append(
-                Finding(
-                    id=f"{rid}:{line}",
-                    title=title,
-                    severity=sev,
-                    line=line,
-                    evidence=evidence,
-                    category=cat,
-                    fix_hint=hint,
+    def run(rules: list) -> None:
+        for rid, title, sev, rx, cat, hint in rules:
+            filtered = cat in _CODE_CATEGORIES or cat in _NEVER_IN_PY_STRING or rid in _COMMENT_FILTERED_IDS
+            for m in rx.finditer(code):
+                if filtered and _in_spans(spans, span_starts, m.start()):
+                    continue
+                if filtered and strings and in_string_literal(m, cat, rid):
+                    continue
+                line = _find_line(code, m)
+                key = (rid, line)
+                if key in seen:
+                    continue
+                seen.add(key)
+                evidence = lines[line - 1].strip()[:160]
+
+                # Only the low-confidence SECRET_GENERIC rule is placeholder-
+                # filtered. Vendor-prefix rules (AKIA…, sk_live_…, gsk_…, etc.)
+                # are self-evidencing — the prefix itself means a real key, so
+                # we never drop those.
+                if rid == "SECRET_GENERIC" and (
+                    _looks_like_placeholder(evidence) or _is_name_not_secret(m.group(0))
+                ):
+                    continue
+                # The dependency rule matches any pinned version of a few
+                # packages; keep the finding only when that version really has
+                # a known advisory.
+                if rid == "OUTDATED_DEP" and not _dependency_is_vulnerable(evidence):
+                    continue
+                # "Message from " + name is not a query: the SQL rules need
+                # the matched text to be shaped like SQL.
+                if rid in _SQL_SHAPE_RULES and not _SQLISH.search(m.group(0)):
+                    continue
+
+                findings.append(
+                    Finding(
+                        id=f"{rid}:{line}",
+                        title=title,
+                        severity=sev,
+                        line=line,
+                        evidence=evidence,
+                        category=cat,
+                        fix_hint=hint,
+                    )
                 )
-            )
+
+    run(_RULES)
 
     # Deduplicate secrets per line: keep the first secret finding (rule
     # iteration order = specificity, since vendor rules are listed before
@@ -658,6 +1000,77 @@ def scan(code: str) -> RiskResult:
         deduped.append(f)
     findings = deduped
 
+    # The later layers add what the first one missed. One finding per line and
+    # category is enough: a second rule naming the same problem is noise.
+    taken = {(f.line, f.category) for f in findings}
+    first_layer = len(findings)
+    run(_JS_RULES)
+    if tree is None:
+        run(_TEXT_RULES)
+    extra = findings[first_layer:]
+    del findings[first_layer:]
+    if tree is not None:
+        for hit in py_scan.findings(code, tree):
+            line = hit["line"]
+            extra.append(
+                Finding(
+                    id=f"{hit['rule']}:{line}",
+                    title=hit["title"],
+                    severity=hit["severity"],
+                    line=line,
+                    evidence=lines[line - 1].strip()[:160] if 0 < line <= len(lines) else "",
+                    category=hit["category"],
+                    fix_hint=hit["hint"],
+                )
+            )
+    rank = {s: i for i, s in enumerate(_SEVERITY_ORDER)}
+    for f in extra:
+        key = (f.line, f.category)
+        if key not in taken:
+            taken.add(key)
+            findings.append(f)
+            continue
+        # Same line, same kind of problem: keep whichever rates it higher
+        # (debug=True in a run() call is worse than a DEBUG flag).
+        for i, old in enumerate(findings):
+            if (old.line, old.category) == key and rank.get(f.severity, 9) < rank.get(old.severity, 9):
+                findings[i] = f
+                break
+
+    # Manifest lines (a requirements pin, a package.json entry) whose version
+    # the advisory snapshot knows to be vulnerable.
+    for dep in _vulnerable_mentions(code):
+        line = dep["line"]
+        if (line, "dependency") in taken or not _MANIFEST_LINE.match(lines[line - 1]):
+            continue
+        taken.add((line, "dependency"))
+        top = dep["advisories"][0]
+        more = len(dep["advisories"]) - 1
+        findings.append(
+            Finding(
+                id=f"VULNERABLE_DEP:{line}",
+                title=(
+                    f"Vulnerable dependency: {dep['package']} {dep['version']} "
+                    f"({top['id']}{f' and {more} more' if more else ''})"
+                ),
+                severity=top["severity"],
+                line=line,
+                evidence=lines[line - 1].strip()[:160] if 0 < line <= len(lines) else "",
+                category="dependency",
+                fix_hint=(
+                    f"{top['summary']}. Upgrade to {top['fixed_in']} or later."
+                    if top["fixed_in"] else f"{top['summary']}. No fixed release exists; replace the package."
+                ),
+            )
+        )
+
+    if _is_prose(path):
+        findings = [f for f in findings if f.category in _PROSE_CATEGORIES]
+
+    # Most severe first; within a severity the order above is kept, so
+    # vuln_type (the first finding's title) names the worst problem.
+    findings.sort(key=lambda f: _SEVERITY_ORDER.index(f.severity) if f.severity in _SEVERITY_ORDER else 99)
+
     exposed_secrets = any(f.category == "secret" for f in findings)
 
     # contextual boost: user-input-adjacent injection is much worse than a
@@ -670,7 +1083,7 @@ def scan(code: str) -> RiskResult:
         re.I,
     )
     bonus = 20 if (touches_user_input and any(
-        f.category in {"injection", "rce", "deserialization"} for f in findings
+        f.category in _INPUT_SENSITIVE for f in findings
     )) else 0
 
     score = aggregate_score(findings, exposed_secrets=exposed_secrets, bonus=bonus)

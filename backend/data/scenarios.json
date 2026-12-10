@@ -63,7 +63,7 @@
       "summary": "16-hour buffer — system offers a 2 AM canary with 5% → 25% → 100% rollout.",
       "severity": "medium",
       "expected_action": "STAGED_DEPLOY",
-      "code": "# dashboard_query.py\nimport lodash  # lodash==4.17.19  (CVE-2020-8203 prototype pollution)\n\ndef dashboard_rows(account_id, term):\n    q = \"SELECT * FROM accounts WHERE id=\" + str(account_id)\n    return db.execute(q)\n",
+      "code": "# dashboard_query.py\nimport lodash  # lodash==4.17.15  (CVE-2020-8203 prototype pollution)\n\ndef dashboard_rows(account_id, term):\n    q = \"SELECT * FROM accounts WHERE id=\" + str(account_id)\n    return db.execute(q)\n",
       "author": "senior_dev",
       "branch": "feature/dashboard-v3",
       "repo": "mindmirror/web-app",
