@@ -110,7 +110,7 @@ def test_preflight_points_out_settings_from_the_earlier_providers(tmp_path, monk
 
 
 def test_preflight_never_prints_the_key(tmp_path, monkeypatch, capsys):
-    secret = "sk-ant-api03-THIS-MUST-NOT-APPEAR"
+    secret = "sk-ant-" + "api03-THIS-MUST-NOT-APPEAR"     # in two parts: not a key-shaped literal
     monkeypatch.setenv("ANTHROPIC_API_KEY", secret)
     monkeypatch.setattr(config, "LLM_ENABLED", True)
     out = _config_report(monkeypatch, capsys, tmp_path, [])

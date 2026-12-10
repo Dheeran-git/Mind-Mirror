@@ -174,15 +174,15 @@ def match_offline(ecosystem: str, name: str, version: str) -> list[dict]:
 
 
 _MENTION_RXS = (
-    # requirements / comment style: lodash==4.17.15, lodash@4.17.15
+    # requirements / comment style: name==1.2.3, name@1.2.3
     re.compile(r"(?<![\w.@/-])(@?[A-Za-z0-9][\w.\-/]*)\s*(?:==|@)\s*v?(\d+(?:\.\d+){1,3})"),
-    # package.json style: "lodash": "^4.17.15"
+    # package.json style: "name": "^1.2.3"
     re.compile(r"[\"'](@?[A-Za-z0-9][\w.\-/]*)[\"']\s*:\s*[\"'][\^~]?v?(\d+(?:\.\d+){1,3})[\"']"),
 )
 
 
 def find_in_text(code: str) -> list[dict]:
-    """Package versions named in a piece of source ("lodash==4.17.15" in a
+    """Package versions named in a piece of source (a "name==1.2.3" in a
     comment or a requirements line) that the bundled snapshot knows to be
     vulnerable. Offline and instant; used to draw the dependency layer of the
     flow graph for a single snippet."""

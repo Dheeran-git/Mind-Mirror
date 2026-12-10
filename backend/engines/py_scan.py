@@ -131,6 +131,47 @@ def ignored_spans(code: str, tree: ast.Module) -> list[tuple[int, int]]:
     return spans
 
 
+def string_spans(code: str) -> list[tuple[int, int, bool]]:
+    """Sorted (start, end, holds_line_breaks) ranges of plain string literals.
+
+    f-strings are left out: text inside one is code that runs. A literal that
+    holds line breaks, typed or as "\\n", is how a file carries a sample of
+    other code (a test fixture, a prompt, a template).
+    """
+    starts = _line_starts(code)
+    spans: list[tuple[int, int, bool]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+            if tok.type != tokenize.STRING:
+                continue
+            text = tok.string
+            quote = min((i for i in (text.find("'"), text.find('"')) if i >= 0), default=0)
+            if "f" in text[:quote].lower():
+                continue                    # Python before 3.12 gives an f-string as one STRING
+            begin = starts[tok.start[0] - 1] + tok.start[1]
+            end = starts[tok.end[0] - 1] + tok.end[1]
+            spans.append((begin, end, tok.start[0] != tok.end[0] or "\\n" in text))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    spans.sort()
+    return spans
+
+
+_RUNS_TEXT = {"exec", "eval", "compile", "execfile", "run_code", "runsource", "run_string"}
+
+
+def runs_text_as_code(tree: ast.Module) -> bool:
+    """True when the file executes text somewhere (exec, eval, compile): then a
+    string that holds code is not just a sample, it may be what runs."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if name in _RUNS_TEXT:
+                return True
+    return False
+
+
 def generic_comment_spans(code: str) -> list[tuple[int, int]]:
     """Comment ranges of C-family text (// and /* */), used for everything
     that is not Python. `#` is not treated as a comment marker here: in YAML,

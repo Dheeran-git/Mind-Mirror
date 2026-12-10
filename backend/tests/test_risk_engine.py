@@ -406,3 +406,105 @@ def test_a_large_file_scans_quickly():
     result = scan(code)
     assert time.perf_counter() - t0 < 3.0
     assert result.findings == []
+
+
+# ------------------------------------------------- names, samples, prose
+# Found by scanning this project with itself: things that look like a problem
+# to a pattern and are not one.
+
+@pytest.mark.parametrize("code", [
+    'const TOKEN_KEY = "mindmirror.gh.token";\n',            # a storage key, namespaced
+    'THEME_KEY = "dds-theme-mode"\n',                        # a lookup key
+    'CACHE_KEY = "user_profile_cache"\n',
+    'ROUTING_KEY = "orders.created.v2"\n',
+    'auth_token = "session.auth.token"\n',                   # a namespaced name, whatever it is called
+])
+def test_a_key_name_is_not_a_hardcoded_credential(code):
+    result = scan(code)
+    assert not result.exposed_secrets, [f.title for f in result.findings]
+
+
+@pytest.mark.parametrize("code", [
+    "password = 'hunter2hunter2'\n",
+    'DB_PASSWORD = "prod-db-Pa55w0rd-2026"\n',
+    'API_KEY = "live-payments-key"\n',                       # a credential key, even in plain words
+    'SECRET_KEY = "dev-secret-key-do-not-use"\n',
+    'client_secret = "correct-horse-battery"\n',
+    'TOKEN_KEY = "9f8a7b6c5d4e3f2a1b0c"\n',                  # called a key name, shaped like a secret
+])
+def test_a_real_looking_credential_is_still_reported(code):
+    assert scan(code).exposed_secrets
+
+
+def test_a_code_sample_held_in_a_string_is_not_a_finding():
+    code = (
+        "def probe():\n"
+        "    sample = \"def get(user_id):\\n    q = 'SELECT * FROM users WHERE id=' + str(user_id)\\n\"\n"
+        "    fixture = '''\n"
+        "import pickle, os\n"
+        "def load(blob):\n"
+        "    os.system('convert ' + blob)\n"
+        "    return pickle.loads(blob)\n"
+        "'''\n"
+        "    return sample, fixture\n"
+    )
+    assert scan(code).findings == []
+
+
+def test_the_same_sample_counts_when_the_file_runs_text_as_code():
+    code = (
+        "payload = '''\n"
+        "import os\n"
+        "os.system('convert ' + name)\n"
+        "'''\n"
+        "exec(payload)\n"
+    )
+    cats = {f.category for f in scan(code).findings}
+    assert "injection" in cats or "rce" in cats
+
+
+def test_a_command_or_query_in_a_one_line_string_is_still_code():
+    assert any(f.category == "destructive" for f in scan("import os\nos.system('rm -rf /')\n").findings)
+    assert any(f.category == "injection"
+               for f in scan("def q(cur, uid):\n    cur.execute('SELECT * FROM t WHERE id = ' + uid)\n").findings)
+    fstring = "def q(cur, uid):\n    cur.execute(f\"SELECT * FROM users WHERE id = {uid}\")\n"
+    assert any(f.category == "injection" for f in scan(fstring).findings)
+
+
+def test_infrastructure_words_inside_python_strings_or_comments_are_not_infrastructure():
+    code = (
+        "RULE = r'\\b(SYS_ADMIN|NET_ADMIN|NET_RAW)\\b'\n"
+        "HINT = 'Set runAsUser to a non-zero UID; drop NET_RAW capability.'\n"
+        "# privileged: true would be flagged in a manifest\n"
+        "TITLE = 'Debug server enabled (debug=True)'\n"
+    )
+    assert scan(code).findings == []
+
+
+def test_infrastructure_in_a_js_comment_is_not_reported_but_in_a_manifest_it_is():
+    comment = '// Terraform: acl = "public-read" -> "private"\nexport const x = 1;\n'
+    assert not any(f.category == "iac" for f in scan(comment).findings)
+    manifest = "spec:\n  containers:\n    - name: app\n      securityContext:\n        privileged: true\n"
+    assert any(f.category == "iac" for f in scan(manifest).findings)
+
+
+def test_the_f_that_ends_a_word_is_not_an_f_string_prefix():
+    tsx = (
+        'if (looksSarif) update({ mode: "sarif", sarif: content });\n'
+        'else update({ mode: "code", code: content, exampleId: "" });\n'
+        "const authorOptions = Array.from(new Set([...AUTHORS, ...authors]));\n"
+    )
+    assert scan(tsx).findings == []
+
+
+def test_a_document_is_checked_for_secrets_only():
+    prose = (
+        "# Notes\n\nA decoded `pickle.loads` gets only SUGGEST_FIX, and `os.system(cmd)` is forbidden.\n\n"
+        "```\nexport STRIPE_KEY=" + "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc\n```\n"
+    )
+    as_code = scan(prose)
+    as_doc = scan(prose, path="docs/NOTES.md")
+    assert any(f.category in {"deserialization", "injection"} for f in as_code.findings)
+    assert {f.category for f in as_doc.findings} == {"secret"}
+    assert as_doc.exposed_secrets
+    assert scan("flask==0.12\nrequests==2.19.1\n", path="requirements.txt").findings   # a manifest is not prose

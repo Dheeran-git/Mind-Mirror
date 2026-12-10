@@ -343,7 +343,7 @@ function depBump(evidence: string): ProposedFix | null {
   if (!target) return null;
 
   // Preserve the surrounding shape of the line:
-  //  - `requests==2.30.0`         → `requests>=2.32.0`
+  //  - an exact pin (`name==old`)  → `name>=fixed`
   //  - `"lodash": "^4.17.0"`      → `"lodash": ">=4.17.21"`
   //  - `lodash >= 4.17`           → `lodash >= 4.17.21`
   let replacement: string;

@@ -293,7 +293,7 @@ _RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
         "String-concatenated SQL query",
         "high",
         _rx(
-            r"['\"][^'\"]*(SELECT|INSERT|UPDATE|DELETE|WHERE|FROM)[^'\"]*['\"]\s*\+"
+            r"['\"][^'\"\n]*(SELECT|INSERT|UPDATE|DELETE|WHERE|FROM)[^'\"\n]*['\"]\s*\+"
         ),
         "injection",
         "Parameterize the query. Never concatenate user input into SQL.",
@@ -302,7 +302,9 @@ _RULES: list[tuple[str, str, Severity, re.Pattern[str], str, str]] = [
         "SQL_INJECTION_FSTRING",
         "SQL via f-string interpolation",
         "high",
-        _rx(r"f['\"][^'\"]*(SELECT|INSERT|UPDATE|DELETE)[^'\"]*\{[^}]+\}[^'\"]*['\"]"),
+        # the f must be a string prefix: the f that ends "sarif" is not one
+        _rx(r"(?<![\w'\"])(?:[rb]?f|f[rb]?)['\"][^'\"\n]*(SELECT|INSERT|UPDATE|DELETE)"
+            r"[^'\"\n]*\{[^}\n]+\}[^'\"\n]*['\"]"),
         "injection",
         "Never interpolate user input into SQL. Use bind parameters.",
     ),
@@ -717,19 +719,57 @@ _SQL_SHAPE_RULES = frozenset({
     "SQL_INJECTION_CONCAT", "SQL_INJECTION_FSTRING", "SQL_INJECTION_CONCAT_QUOTED", "SQL_INJECTION_FORMAT",
 })
 _SQLISH = re.compile(
-    r"\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b"
+    r"\bselect\b[^\n]*\bfrom\b|\binsert\s+into\b|\bupdate\s+[\w.`\"\[\]]+\s+set\b|\bdelete\s+from\b"
     r"|\bwhere\b[^'\"]*(?:=|<|>|\blike\b|\bin\b)|\border\s+by\b|\bvalues\s*\(|\bdrop\s+table\b"
     r"|\bfrom\s+\w+\s+(?:where|join|order|group|limit)\b",
     re.I,
 )
 
 # Categories whose regex matches are dropped when they begin inside a
-# comment or docstring. Secrets, dependencies and IaC are never filtered.
+# comment or docstring. Secrets and dependencies are never filtered: a key in
+# a comment is still a leaked key.
 _CODE_CATEGORIES = frozenset({
     "rce", "injection", "deserialization", "crypto", "destructive", "auth",
     "xss", "path-traversal", "ssrf",
 })
 _COMMENT_FILTERED_IDS = frozenset({"DEBUG_FLAG"})
+# In a Python file, text matching one of these inside any string literal is
+# never the thing itself: a Kubernetes key in a string is not a manifest, and
+# "debug=True" in a message is not the flag.
+_NEVER_IN_PY_STRING = frozenset({"iac"})
+# Documents are prose about code. Only what is dangerous to publish in any
+# file is reported in them.
+_PROSE_SUFFIXES = (".md", ".markdown", ".mdx", ".rst", ".adoc", ".txt")
+_PROSE_CATEGORIES = frozenset({"secret", "dependency"})
+
+# SECRET_GENERIC fires on NAME = "value" when the name ends in key, token,
+# password and the like. Two shapes of value are names, not secrets:
+#   a namespaced identifier   TOKEN_KEY = "mindmirror.gh.token"
+#   a lookup key              THEME_KEY = "dds-theme", CACHE_KEY = "user_profile"
+_NAMESPACED_VALUE = re.compile(r"[a-z][a-z0-9]*(?:[.:/][a-z][a-z0-9_-]*)+")
+_WORDS_VALUE = re.compile(r"[a-z]+(?:[._:/-][a-z]+)+")
+_CREDENTIAL_KEY_NAME = re.compile(
+    r"(?:api|secret|private|access|client|auth|encryption|signing|license|ssh|master|"
+    r"service|account|consumer|deploy|webhook|app|aws|gcp|azure|stripe|jwt|hmac)[_-]?key$", re.I)
+_GENERIC_SECRET_PARTS = re.compile(r"^(?P<name>[\w-]+)\s*[:=]\s*['\"](?P<value>[^'\"\s]+)['\"]$")
+
+
+def _is_name_not_secret(match_text: str) -> bool:
+    m = _GENERIC_SECRET_PARTS.match(match_text.strip())
+    if not m:
+        return False
+    name, value = m.group("name"), m.group("value")
+    if _NAMESPACED_VALUE.fullmatch(value):
+        return True
+    return (
+        name.lower().endswith("key")
+        and not _CREDENTIAL_KEY_NAME.search(name)
+        and bool(_WORDS_VALUE.fullmatch(value))
+    )
+
+
+def _is_prose(path: str | None) -> bool:
+    return bool(path) and path.rsplit("/", 1)[-1].lower().endswith(_PROSE_SUFFIXES)
 # A finding in one of these, next to user input, is worse than the same
 # line fed by a constant.
 _INPUT_SENSITIVE = frozenset({"injection", "rce", "deserialization", "xss", "path-traversal", "ssrf"})
@@ -864,22 +904,47 @@ def _in_spans(spans: list[tuple[int, int]], starts: list[int], pos: int) -> bool
     return i >= 0 and spans[i][0] <= pos < spans[i][1]
 
 
-def scan(code: str) -> RiskResult:
-    """Run all rules over `code` and produce a RiskResult."""
+def scan(code: str, path: str | None = None) -> RiskResult:
+    """Run all rules over `code` and produce a RiskResult.
+
+    `path`, when the caller knows it, says what kind of file this is: a
+    document (README.md) is only checked for what must not be published.
+    """
     code = normalize_source(code)
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
     lines = _lines(code)
 
     tree = py_scan.parse(code)
-    spans = py_scan.ignored_spans(code, tree) if tree is not None else py_scan.generic_comment_spans(code)
+    if tree is not None:
+        spans = py_scan.ignored_spans(code, tree)
+        strings = py_scan.string_spans(code)
+        # A string that holds code is a sample (a fixture, a prompt) unless
+        # this file runs text as code somewhere.
+        samples_are_inert = not py_scan.runs_text_as_code(tree)
+    else:
+        spans = py_scan.generic_comment_spans(code)
+        strings = []
+        samples_are_inert = False
     span_starts = [a for a, _ in spans]
+    string_starts = [a for a, _, _ in strings]
+
+    def in_string_literal(m: re.Match[str], cat: str, rid: str) -> bool:
+        """The whole match sits inside one Python string literal that is data."""
+        i = bisect.bisect_right(string_starts, m.start()) - 1
+        if i < 0 or m.end() > strings[i][1]:
+            return False
+        if cat in _NEVER_IN_PY_STRING or rid in _COMMENT_FILTERED_IDS:
+            return True
+        return strings[i][2] and samples_are_inert
 
     def run(rules: list) -> None:
         for rid, title, sev, rx, cat, hint in rules:
-            filtered = cat in _CODE_CATEGORIES or rid in _COMMENT_FILTERED_IDS
+            filtered = cat in _CODE_CATEGORIES or cat in _NEVER_IN_PY_STRING or rid in _COMMENT_FILTERED_IDS
             for m in rx.finditer(code):
                 if filtered and _in_spans(spans, span_starts, m.start()):
+                    continue
+                if filtered and strings and in_string_literal(m, cat, rid):
                     continue
                 line = _find_line(code, m)
                 key = (rid, line)
@@ -892,7 +957,9 @@ def scan(code: str) -> RiskResult:
                 # filtered. Vendor-prefix rules (AKIA…, sk_live_…, gsk_…, etc.)
                 # are self-evidencing — the prefix itself means a real key, so
                 # we never drop those.
-                if rid == "SECRET_GENERIC" and _looks_like_placeholder(evidence):
+                if rid == "SECRET_GENERIC" and (
+                    _looks_like_placeholder(evidence) or _is_name_not_secret(m.group(0))
+                ):
                     continue
                 # The dependency rule matches any pinned version of a few
                 # packages; keep the finding only when that version really has
@@ -996,6 +1063,9 @@ def scan(code: str) -> RiskResult:
                 ),
             )
         )
+
+    if _is_prose(path):
+        findings = [f for f in findings if f.category in _PROSE_CATEGORIES]
 
     # Most severe first; within a severity the order above is kept, so
     # vuln_type (the first finding's title) names the worst problem.

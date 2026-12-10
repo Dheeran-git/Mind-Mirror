@@ -829,7 +829,7 @@ async def visualize_repo(token: str, owner: str, repo: str) -> dict:
     nodes: list[dict] = []
     summary = {"critical": 0, "high": 0, "medium": 0, "low": 0, "safe": 0}
     for path, text in contents.items():
-        scan = risk_engine.scan(text).to_dict()
+        scan = risk_engine.scan(text, path=path).to_dict()
         sev = scan["severity"]
         if scan["risk_score"] <= 0 and not scan["vulnerabilities"]:
             display_sev = "safe"

@@ -417,7 +417,7 @@ async def analyze(req: AnalyzeRequest) -> dict:
     push_time = req.push_time or utcnow()
     deadline = req.deadline or (push_time + timedelta(hours=8))
 
-    risk_result = risk_engine.scan(code)
+    risk_result = risk_engine.scan(code, path=req.path)
     return await _decide(
         risk_result, code,
         author=req.author, branch=req.branch,
@@ -566,6 +566,7 @@ async def github_analyze_commit(
             repo=repo_slug,
             scenario_id=None,
             language="auto",
+            path=f["path"],
         )
         async with gate:
             res = await analyze(req)
@@ -905,7 +906,24 @@ async def github_ai_exploitation(
 
 
 # --- Serve built frontend in production (optional) ---
-_FRONT_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+_FRONT_DIST = (Path(__file__).resolve().parent.parent / "frontend" / "dist").resolve()
+
+
+def _front_file(full_path: str) -> Path | None:
+    """The built file a URL path names, or None.
+
+    The path comes from the request, so it is resolved and then required to
+    still be inside the build folder: "/..%2f..%2f.env" must never be read
+    from disk, whatever the encoding of the dots and slashes.
+    """
+    try:
+        target = (_FRONT_DIST / full_path).resolve()
+        inside = target.is_relative_to(_FRONT_DIST) and target.is_file()
+    except (OSError, ValueError, RuntimeError):      # over-long names, NUL bytes, symlink loops
+        return None
+    return target if inside else None
+
+
 if _FRONT_DIST.exists():
     app.mount("/assets", StaticFiles(directory=_FRONT_DIST / "assets"), name="assets")
 
@@ -915,7 +933,7 @@ if _FRONT_DIST.exists():
 
     @app.get("/{full_path:path}")
     def spa_catch_all(full_path: str) -> FileResponse:
-        target = _FRONT_DIST / full_path
-        if target.exists() and target.is_file():
-            return FileResponse(target)
-        return FileResponse(_FRONT_DIST / "index.html")
+        # An API path that matched no route is an error, not a page.
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(_front_file(full_path) or _FRONT_DIST / "index.html")

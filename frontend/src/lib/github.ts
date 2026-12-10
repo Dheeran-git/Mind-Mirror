@@ -1,3 +1,4 @@
+import { describeHttpError, request } from "./httpError";
 import type { AnalyzeResponse } from "./types";
 
 const TOKEN_KEY = "mindmirror.gh.token";
@@ -299,7 +300,7 @@ export interface RepoVisualization {
 // --- Fetch helpers ---
 
 async function postJSON<T>(path: string, body: unknown, token?: string): Promise<T> {
-  const res = await fetch(path, {
+  const res = await request(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -311,7 +312,7 @@ async function postJSON<T>(path: string, body: unknown, token?: string): Promise
 }
 
 async function getJSON<T>(path: string, token?: string): Promise<T> {
-  const res = await fetch(path, {
+  const res = await request(path, {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   return handle<T>(res);
@@ -319,7 +320,7 @@ async function getJSON<T>(path: string, token?: string): Promise<T> {
 
 async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText);
+    const text = await res.text().catch(() => "");
     let payload: unknown = null;
     try {
       const parsed = JSON.parse(text);
@@ -330,7 +331,7 @@ async function handle<T>(res: Response): Promise<T> {
     } catch {
       /* not JSON — leave payload null */
     }
-    const err = new Error(`${res.status} ${text}`) as Error & {
+    const err = new Error(describeHttpError(res.status, res.statusText, text)) as Error & {
       status: number;
       payload: unknown;
     };

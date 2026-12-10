@@ -8,23 +8,16 @@ import type {
   RlTraining,
   Scenario,
 } from "./types";
+import { describeHttpError, request } from "./httpError";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await request(path, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText);
-    // FastAPI puts the human-readable reason under "detail".
-    let detail = text;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed.detail === "string") detail = parsed.detail;
-    } catch {
-      /* not JSON */
-    }
-    const err = new Error(detail || `${res.status} ${res.statusText}`) as Error & { status: number };
+    const text = await res.text().catch(() => "");
+    const err = new Error(describeHttpError(res.status, res.statusText, text)) as Error & { status: number };
     err.status = res.status;
     throw err;
   }
