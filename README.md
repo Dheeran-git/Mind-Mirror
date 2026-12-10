@@ -143,7 +143,7 @@ answer.
 | `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, OSV and GitHub |
 | `npm run dev` | Backend (auto-reload) and frontend dev server |
 | `npm run build` then `npm run start` | Production build served by the backend alone on http://localhost:8000 |
-| `npm test` | The backend test suite (471 tests, no network or key needed) |
+| `npm test` | The backend test suite (479 tests, no network or key needed) |
 | `npm run test:scenarios` | The five scenarios against the running backend |
 | `npm run reset-demo` | Empty history, starting risk debt, seeded authors, untrained RL agent |
 | `npm run typecheck` | TypeScript check of the frontend |
@@ -155,7 +155,7 @@ Everything lives in `.env` (see `.env.example` for the full list).
 | Setting | Default | Meaning |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | none | Claude key. The app never logs or returns it |
-| `LLM_MODEL` | `claude-opus-5-5` | Claude model id |
+| `LLM_MODEL` | `claude-opus-5-5` | Claude model id. `claude-sonnet-5-5` and `claude-haiku-5-5` answer faster and cost less |
 | `LLM_EFFORT` | `low` | How much the model thinks: low, medium, high, xhigh, max |
 | `LLM_TIMEOUT_SEC` | `30` | After this the simulator answers and the card says so (minimum 20) |
 | `LLM_SEND_CODE` | `true` | `false`: the LLM sees the scan report only and the code never leaves the machine |
@@ -184,7 +184,8 @@ Run `npm run preflight` first: it names the problem and the fix.
 
 | Symptom | Cause and fix |
 |---|---|
-| The LLM card says *Built-in simulator* | No key, or Claude did not answer. The card gives the reason; preflight tests the key |
+| The LLM card says *Built-in simulator* | No key, or Claude did not answer. The card gives the reason; preflight tests the key. After a failure Claude is retried automatically within two minutes |
+| Answers from Claude feel slow | Set `LLM_MODEL=claude-sonnet-5-5` or `claude-haiku-5-5` in `.env` (faster, cheaper) and restart |
 | `Port 8000 is already in use` | An old backend is still running. Windows: `netstat -ano \| findstr :8000`, then `taskkill /F /PID <number>` |
 | Preflight says it found `.env.txt` | Notepad added `.txt`. Rename the file to exactly `.env` |
 | The Security report says *offline snapshot* | OSV.dev could not be reached. Results come from the bundled advisories |
@@ -193,7 +194,7 @@ Run `npm run preflight` first: it names the problem and the fix.
 
 ## Tests and evaluation
 
-`npm test` runs 471 tests: the scanner on some 130 vulnerable and benign
+`npm test` runs 479 tests: the scanner on some 130 vulnerable and benign
 snippets, the decision rules, the RL agent, the request shapes sent to Claude,
 dependency lookups, code quality, the HTTP surface and settings handling.
 
@@ -224,7 +225,7 @@ backend/
     sarif_ingest.py       findings from another scanner's SARIF report
     github.py · github_visualize.py   GitHub API, repository scan, import graph
   data/scenarios.json     the five demo scenarios
-  tests/                  471 tests
+  tests/                  479 tests
 frontend/src/
   pages/                  landing page · analyzer and its ten tabs
   components/analyzer/    decision banner, flow graph, agents, debate, RL table, …

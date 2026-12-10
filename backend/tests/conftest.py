@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from backend import config
-from backend.engines import rl_agent
+from backend.engines import llm_agent, rl_agent
 
 
 def _use_state_dir(set_attr, state_dir: Path) -> None:
@@ -45,3 +45,6 @@ def simulated_llm(monkeypatch):
     network even when .env holds one. MINDMIRROR_LIVE_LLM=1 calls Claude."""
     if os.getenv("MINDMIRROR_LIVE_LLM", "").strip() != "1":
         monkeypatch.setattr(config, "LLM_ENABLED", False)
+    # no pause carried over from a test that made Claude fail
+    monkeypatch.setattr(llm_agent, "_paused_until", 0.0)
+    monkeypatch.setattr(llm_agent, "_timeouts_in_a_row", 0)

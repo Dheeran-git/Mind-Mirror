@@ -3,6 +3,8 @@ the final reconciliation with the deadline, first-run seed data and the
 endpoints that expose and reset runtime state."""
 from __future__ import annotations
 
+import asyncio
+
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -366,8 +368,10 @@ def _fake_client(calls: list, reject: set, text='{"action":"PASS","reasoning":"o
         async def create(self, **kw):
             if self.beta:
                 shape = "fallback+structured"
+            elif "output_config" not in kw:
+                shape = "plain"
             else:
-                shape = "structured" if "output_config" in kw else "plain"
+                shape = "structured+effort" if "effort" in kw["output_config"] else "structured"
             calls.append((shape, kw))
             if shape in reject:
                 raise bad_request()
@@ -416,10 +420,10 @@ async def test_falls_back_to_simpler_shapes_and_remembers(monkeypatch, fresh_var
     wrapped = 'Here you go:\n```json\n{"action":"SUGGEST_FIX","reasoning":"r","confidence":0.5}\n```'
     monkeypatch.setattr(
         anthropic, "AsyncAnthropic",
-        _fake_client(calls, {"fallback+structured", "structured"}, text=wrapped),
+        _fake_client(calls, {"fallback+structured", "structured+effort", "structured"}, text=wrapped),
     )
     out = await _ask()
-    assert [c[0] for c in calls] == ["fallback+structured", "structured", "plain"]
+    assert [c[0] for c in calls] == ["fallback+structured", "structured+effort", "structured", "plain"]
     assert out["data"]["action"] == "SUGGEST_FIX" and out["variant"] == "plain"
     assert "single JSON object" in calls[-1][1]["system"]
     # the next call goes straight to the shape that worked
@@ -470,3 +474,97 @@ async def test_live_answer_is_labelled_and_reads_code(monkeypatch, fresh_variant
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_without_the_fallback_beta_the_effort_setting_is_kept(monkeypatch, fresh_variant):
+    """An account without the beta must not silently run at the model's default
+    effort: the second shape drops only the fallback."""
+    import anthropic
+    calls: list = []
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", _fake_client(calls, {"fallback+structured"}))
+    out = await _ask()
+    assert [c[0] for c in calls] == ["fallback+structured", "structured+effort"]
+    assert out["variant"] == "structured+effort"
+    kw = calls[-1][1]
+    assert kw["output_config"]["effort"] == config.LLM_EFFORT
+    assert "fallbacks" not in kw and "betas" not in kw
+
+
+# ------------------------------------------- when Claude cannot be reached
+
+_RISK = {"risk_score": 0, "exposed_secrets": False, "severity": "low", "vulnerabilities": []}
+_BLAST = {"user_impact_pct": 0, "affected_services": [], "recovery_minutes": 0}
+
+
+async def _llm_decide():
+    return await llm_agent.decide(_RISK, _BLAST, {"weight": 0}, {}, "feature/x", "dev", "x = 1\n")
+
+
+def _failing_claude(monkeypatch, make_error, calls: list):
+    async def call(*_a, **_k):
+        calls.append(1)
+        raise make_error()
+    monkeypatch.setattr(llm_agent, "call_claude", call)
+    monkeypatch.setattr(config, "LLM_ENABLED", True)
+
+
+def _error_named(name: str):
+    return type(name, (Exception,), {})("boom")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name,words", [
+    ("APIConnectionError", "could not be reached"),
+    ("AuthenticationError", "key was rejected"),
+    ("NotFoundError", "cannot use the model"),
+    ("RateLimitError", "rate limit"),
+])
+async def test_after_a_failure_that_will_repeat_claude_is_not_asked_again_for_a_while(monkeypatch, name, words):
+    calls: list = []
+    _failing_claude(monkeypatch, lambda: _error_named(name), calls)
+    first = await _llm_decide()
+    assert first["model"] == llm_agent.SIMULATOR and words in first["note"]
+    second = await _llm_decide()
+    third = await _llm_decide()
+    assert len(calls) == 1                                  # no second wait for the same failure
+    assert second["model"] == third["model"] == llm_agent.SIMULATOR
+    assert words in second["note"] and "tried again in" in second["note"]
+    assert second["time_ms"] < 500
+
+
+@pytest.mark.anyio
+async def test_claude_is_asked_again_once_the_pause_is_over(monkeypatch):
+    calls: list = []
+    _failing_claude(monkeypatch, lambda: _error_named("APIConnectionError"), calls)
+    await _llm_decide()
+    assert llm_agent._paused_until > 0
+    monkeypatch.setattr(llm_agent, "_paused_until", 0.0)    # the pause has run out
+
+    async def working(*_a, **_k):
+        calls.append(1)
+        return {"decision": {"action": "PASS", "reasoning": "fine", "confidence": 0.9}, "served_by": "claude-opus-5-5"}
+    monkeypatch.setattr(llm_agent, "call_claude", working)
+    out = await _llm_decide()
+    assert len(calls) == 2 and out["model"] == "anthropic/claude-opus-5-5" and out["note"] is None
+
+
+@pytest.mark.anyio
+async def test_one_slow_answer_is_not_an_outage_but_two_in_a_row_are(monkeypatch):
+    calls: list = []
+    _failing_claude(monkeypatch, lambda: asyncio.TimeoutError(), calls)
+    await _llm_decide()
+    assert llm_agent._paused_until == 0.0                   # still trying
+    await _llm_decide()
+    assert len(calls) == 2 and llm_agent._paused_until > 0  # now pausing
+    await _llm_decide()
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_a_failure_about_one_request_does_not_pause_the_next(monkeypatch):
+    calls: list = []
+    _failing_claude(monkeypatch, lambda: llm_agent.LLMUnavailable("bad_json", "x"), calls)
+    await _llm_decide()
+    await _llm_decide()
+    assert len(calls) == 2 and llm_agent._paused_until == 0.0

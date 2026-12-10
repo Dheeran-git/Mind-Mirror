@@ -401,12 +401,14 @@ catch anything the scanner missed.
 - **Server-side fallback**: if a safety classifier declines the request,
   the API re-runs it on another Claude model; the decision names the model
   that answered.
-- **Request shapes.** Three shapes are tried, richest first: fallback +
-  structured output, structured output alone, and a plain request asking
-  for JSON. If the API rejects one (an account without the beta, a model
-  without structured outputs), the next is tried and the one that worked is
+- **Request shapes.** Four shapes are tried, richest first: fallback +
+  structured output + effort; structured output + effort; structured output
+  alone; and a plain request asking for JSON. If the API rejects one (an
+  account without the beta, a model without the effort setting or without
+  structured outputs), the next is tried and the one that worked is
   remembered for later requests.
-- **Timeout** `LLM_TIMEOUT_SEC` (default 30, minimum 20).
+- **Time budget** `LLM_TIMEOUT_SEC` (default 30, minimum 20) for the whole
+  call, 8 seconds of it at most for the connection, and one retry.
 
 ### When Claude does not answer
 
@@ -418,6 +420,14 @@ is a small set of rules over the scan (secrets → block; critical → block;
 SQL concatenation on a non-production branch by a senior author → suggest
 a fix; otherwise by score). It makes the product usable without a key. It
 is not a model and is never labelled as one.
+
+After a failure that the next request would hit again — no network, a
+rejected key, a model the key cannot use, a rate limit, or two timeouts in
+a row — Claude is not called for a short while (20 to 120 seconds by kind
+of failure). Decisions in that window are answered by the simulator at
+once, and the note says when Claude will be tried again. On a network that
+cannot reach the API the first decision takes a few seconds and the rest
+are immediate.
 
 ### Scenario 3 is scripted
 
@@ -1157,7 +1167,7 @@ mindmirror/
 │   ├── data/
 │   │   ├── scenarios.json          # the five demo scenarios (tracked)
 │   │   └── *.json                  # runtime state, created on first run (ignored)
-│   └── tests/                      # 471 tests
+│   └── tests/                      # 479 tests
 │
 ├── eval/                           # evaluation kit: dataset, runner, labelling page, results
 │
@@ -1230,7 +1240,7 @@ npm run start         # everything on http://localhost:8000
 ### Tests
 
 ```
-npm test              # 471 backend tests; no key or network needed
+npm test              # 479 backend tests; no key or network needed
 npm run typecheck     # TypeScript
 npm run test:scenarios   # the five scenarios against the running backend
 npm run reset-demo    # first-run state: empty log, debt 28, seeded authors, untrained RL

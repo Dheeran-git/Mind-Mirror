@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 
@@ -148,8 +149,38 @@ FLOW GRAPH SUMMARY
 # Request shapes, richest first. If the API rejects one (an account without
 # the beta, a model without structured outputs, an SDK that doesn't know a
 # parameter), the next one is tried, and the one that worked is remembered.
-_VARIANTS: tuple[str, ...] = ("fallback+structured", "structured", "plain")
+_VARIANTS: tuple[str, ...] = ("fallback+structured", "structured+effort", "structured", "plain")
 _variant_start = 0
+
+# How long to wait for the connection itself. Short, so that a network that
+# cannot reach the API is found out in seconds, not after the whole budget.
+_CONNECT_TIMEOUT_SEC = 8.0
+
+# After a failure the next request would hit again (no network, a rejected key,
+# a model this key cannot use, a rate limit, repeated timeouts), decisions go
+# straight to the simulator for a short while instead of each one waiting for
+# the same failure. Seconds, by kind of failure.
+_PAUSE_SEC = {"network": 45.0, "credentials": 120.0, "rate": 20.0, "slow": 30.0}
+_paused_until = 0.0
+_paused_reason = ""
+_timeouts_in_a_row = 0
+
+
+def _pause_after(error: Exception) -> float:
+    """Seconds to stop calling Claude after this failure; 0 to keep trying."""
+    global _timeouts_in_a_row
+    name = type(error).__name__
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)) or name == "APITimeoutError":
+        _timeouts_in_a_row += 1          # one slow answer is not an outage; two in a row is
+        return _PAUSE_SEC["slow"] if _timeouts_in_a_row >= 2 else 0.0
+    _timeouts_in_a_row = 0
+    if name == "APIConnectionError":
+        return _PAUSE_SEC["network"]
+    if name in {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}:
+        return _PAUSE_SEC["credentials"]
+    if name == "RateLimitError":
+        return _PAUSE_SEC["rate"]
+    return 0.0
 
 
 def _extract_json(text: str) -> dict:
@@ -175,6 +206,14 @@ async def _send(client, variant: str, system: str, user: str, schema: dict):
             max_tokens=config.LLM_MAX_TOKENS,
             betas=[_FALLBACK_BETA],
             fallbacks="default",
+            output_config={"effort": config.LLM_EFFORT, "format": structured},
+            system=system,
+            messages=messages,
+        )
+    if variant == "structured+effort":
+        return await client.messages.create(
+            model=config.LLM_MODEL,
+            max_tokens=config.LLM_MAX_TOKENS,
             output_config={"effort": config.LLM_EFFORT, "format": structured},
             system=system,
             messages=messages,
@@ -218,7 +257,12 @@ async def ask_json(system: str, user: str, schema: dict) -> dict:
         TypeError,
     )
 
-    async with AsyncAnthropic(timeout=config.LLM_TIMEOUT_SEC) as client:
+    # One retry, not the SDK's default two: this is a gate with a time budget,
+    # and the simulator stands in when Claude cannot answer inside it.
+    timeout = anthropic.Timeout(
+        config.LLM_TIMEOUT_SEC, connect=min(_CONNECT_TIMEOUT_SEC, config.LLM_TIMEOUT_SEC)
+    )
+    async with AsyncAnthropic(timeout=timeout, max_retries=1) as client:
         response = None
         last_error: Exception | None = None
         for idx in range(_variant_start, len(_VARIANTS)):
@@ -319,7 +363,10 @@ def explain_failure(error: Exception) -> str:
     if name == "PermissionDeniedError":
         return "this API key is not allowed to use the requested model or feature"
     if name == "NotFoundError":
-        return f"the model '{config.LLM_MODEL}' was not found (check LLM_MODEL)"
+        return (
+            f"this API key cannot use the model '{config.LLM_MODEL}' "
+            "(set LLM_MODEL in .env to one it can, for example claude-sonnet-5-5)"
+        )
     if name == "RateLimitError":
         return "the Anthropic API rate limit was hit"
     if name == "APIConnectionError":
@@ -347,6 +394,7 @@ async def decide(
     `include_code` sends the source along with the scan results; it defaults
     to config.LLM_SEND_CODE.
     """
+    global _paused_until, _paused_reason, _timeouts_in_a_row
     t0 = time.perf_counter()
     if include_code is None:
         include_code = config.LLM_SEND_CODE
@@ -366,6 +414,12 @@ async def decide(
         note = "Scripted answer for this demo scenario. Paste the same code in the Playground to see the real model."
     elif simulate_scenario:
         note = "Demo scenarios are set to use the simulator (SCENARIO_LLM=simulate)."
+    elif config.LLM_ENABLED and time.monotonic() < _paused_until:
+        wait = max(1, math.ceil(_paused_until - time.monotonic()))
+        note = (
+            f"The simulator answered because {_paused_reason}. "
+            f"Claude will be tried again in {wait} second{'' if wait == 1 else 's'}."
+        )
     elif config.LLM_ENABLED:
         try:
             answer = await asyncio.wait_for(
@@ -377,11 +431,17 @@ async def decide(
             )
             result = answer["decision"]
             provider = f"anthropic/{answer['served_by']}"
+            _timeouts_in_a_row = 0
         except Exception as e:
             reason = explain_failure(e)
             log.warning("Claude call failed, simulating: %s: %s", type(e).__name__, e)
             note = f"The simulator answered because {reason}."
             result = None
+            pause = _pause_after(e)
+            if pause:
+                _paused_until = time.monotonic() + pause
+                _paused_reason = reason
+                log.warning("Not calling Claude for the next %d s; the simulator answers meanwhile", pause)
     else:
         note = (
             "The LLM is off (no ANTHROPIC_API_KEY, or LLM_ENABLED=false), "
