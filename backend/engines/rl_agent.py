@@ -167,18 +167,26 @@ def _state_key(risk: dict, blast: dict, blame: dict, branch: str = "feature") ->
 # Used for Bellman updates (not shown to the user)
 # ---------------------------------------------------------------------------
 
-def _reward(action: str, risk: dict, blast: dict) -> float:
+def _reward(action: str, risk: dict, blast: dict, branch: str = "feature") -> float:
     """
-    Positive reward for conservative decisions on dangerous code,
-    negative for under- or over-reacting.
+    How good `action` was for this push. Positive for a response that fits the
+    risk, negative for under- or over-reacting.
+
+    The same finding costs more to get wrong when more is exposed: on a
+    production or release branch, or when more than 75% of sessions are in
+    the blast radius. There the firmer responses earn more and waving the
+    change through costs more.
+
+    This function is a hand-written stand-in for real outcome feedback
+    (incidents, reverts, review verdicts). What the agent learns is only as
+    good as this signal.
     """
     score   = int(risk.get("risk_score", 0))
     sev     = risk.get("severity", "low")
     secrets = bool(risk.get("exposed_secrets"))
-    blast_pct = float(blast.get("user_impact_pct", 0))
+    exposed = float(blast.get("user_impact_pct", 0)) > 75 or _branch_type(branch) != 0
 
     sev_num = _severity_band(sev)   # 0-3
-    idx     = ACTION_IDX[action]
 
     # --- hard-safety rewards / penalties ---
     if secrets:
@@ -188,11 +196,18 @@ def _reward(action: str, risk: dict, blast: dict) -> float:
         return 1.0 if action == "BLOCK_BUILD" else -0.8
 
     if sev_num >= 2 and score >= 60:          # high severity
-        if action in ("BLOCK_BUILD", "ALERT_TEAM"): return 0.8
-        if action == "SUGGEST_FIX":             return 0.3
-        return -0.5
+        if action == "BLOCK_BUILD": return 1.0 if exposed else 0.8
+        if action == "ALERT_TEAM":  return 0.5 if exposed else 0.8
+        if action == "SUGGEST_FIX": return 0.1 if exposed else 0.3
+        return -0.8 if exposed else -0.5
 
     if score >= 40 or sev_num >= 1:           # medium risk
+        if exposed:
+            if action == "ALERT_TEAM":                  return 0.7
+            if action == "BLOCK_BUILD":                 return 0.5
+            if action in ("SUGGEST_FIX", "AUTO_FIX"):   return 0.4
+            if action == "PASS":                        return -0.8
+            return 0.0
         if action in ("SUGGEST_FIX", "AUTO_FIX", "ALERT_TEAM"): return 0.6
         if action == "PASS":                   return -0.7
         return 0.1
@@ -459,7 +474,7 @@ def decide(
     action_idx = ACTION_IDX[action]
 
     # --- online Bellman update for the action taken ---
-    reward = _reward(action, risk, blast)
+    reward = _reward(action, risk, blast, branch)
     _bellman_update(row_key, action_idx, reward)
     _N[row_key] = _N.get(row_key, 0) + 1
 
@@ -467,7 +482,7 @@ def decide(
     if config.RL_EXPLORE and random.random() < _epsilon():
         other = _enforce_overrides(random.choice(ACTIONS), risk, blast)
         if other != action:
-            _bellman_update(row_key, ACTION_IDX[other], _reward(other, risk, blast))
+            _bellman_update(row_key, ACTION_IDX[other], _reward(other, risk, blast, branch))
 
     _VISITS += 1
 
@@ -602,22 +617,27 @@ def _synthetic_push(rng: random.Random) -> tuple[dict, dict, dict, str]:
 
 def simulate_training(episodes: int = 20000, seed: int = 7, explore_rate: float = 0.5,
                       checkpoints: int = 40) -> dict:
-    """Run Q-learning from the priors on `episodes` synthetic pushes and report
-    how the policy changes. Works on its own table: the live agent's table and
-    the saved file are not read or written.
+    """Run Q-learning on `episodes` synthetic pushes and report how the policy
+    changes. Works on its own tables: the live agent's table and the saved
+    file are not read or written.
 
-    Each episode is one push. The agent takes its greedy action (plus the hard
-    safety overrides) and learns from the reward, exactly as decide() does.
-    With probability `explore_rate` it also learns the reward of one action it
-    did not take, which is how a better action than the prior gets discovered.
+    Three agents see the same pushes:
+      priors only      never learns; every decision is the prior (the
+                       decision matrix or an expert example)
+      priors+learning  what is deployed: starts from the priors and learns
+      from scratch     no priors at all; starts by passing everything and
+                       has only the reward to go on
 
-    Two things are tracked per checkpoint, for the learning agent and for a
-    baseline that never learns (the priors alone) on the same pushes:
+    Each learning agent takes its greedy action (plus the hard safety
+    overrides) and learns from the reward, exactly as decide() does. With
+    probability `explore_rate` it also learns the reward of one action it did
+    not take, which is how an action better than the current one is found.
+
+    Per checkpoint, for each agent:
       reward        the mean reward of the actions taken
       optimal_rate  how often the action taken was one the reward function
                     scores highest for that push
-    "Optimal" is with respect to this module's hand-written reward function,
-    which stands in for real outcome feedback (incidents, reverts).
+    "Optimal" is with respect to this module's hand-written reward function.
     """
     episodes = max(100, min(200_000, int(episodes)))
     explore_rate = max(0.0, min(1.0, float(explore_rate)))
@@ -625,61 +645,71 @@ def simulate_training(episodes: int = 20000, seed: int = 7, explore_rate: float 
     rng = random.Random(seed)
     t0 = time.perf_counter()
 
-    q: dict[str, list[float]] = {}
+    q: dict[str, list[float]] = {}          # priors + learning
+    blank: dict[str, list[float]] = {}      # from scratch
     visits: dict[str, int] = {}
-    example: dict[str, tuple[dict, dict]] = {}
+    example: dict[str, tuple[dict, dict, str]] = {}
     curve: list[dict] = []
-    win = {"r": 0.0, "opt": 0, "br": 0.0, "bopt": 0, "n": 0}
-    totals = {"r": 0.0, "opt": 0, "br": 0.0, "bopt": 0}
+    keys = ("r", "opt", "br", "bopt", "sr", "sopt")
+    win = dict.fromkeys(keys, 0.0)
+    totals = dict.fromkeys(keys, 0.0)
+    n_win = 0
+    pass_idx = ACTION_IDX["PASS"]
+
+    def learn(row: list[float], tie_break: int) -> float:
+        """One decision and its updates on `row`; returns the reward earned."""
+        action = _enforce_overrides(ACTIONS[_greedy_action(row, tie_break)], risk, blast)
+        reward = earned[action]
+        idx = ACTION_IDX[action]
+        row[idx] += ALPHA * (reward - row[idx])
+        if rng.random() < explore_rate:
+            other = _enforce_overrides(rng.choice(ACTIONS), risk, blast)
+            if other != action:
+                j = ACTION_IDX[other]
+                row[j] += ALPHA * (earned[other] - row[j])
+        return reward
 
     for ep in range(1, episodes + 1):
         risk, blast, blame, branch = _synthetic_push(rng)
         state_key = _state_key(risk, blast, blame, branch)
         prior_idx, _ = _prior(state_key, risk, blast, blame)
         row_key = f"{state_key}|{prior_idx}"
+        # what each action earns here, after the hard overrides
+        earned = {a: _reward(_enforce_overrides(a, risk, blast), risk, blast, branch) for a in ACTIONS}
+        best = max(earned.values())
+
         row = q.get(row_key)
         if row is None:
             row = _empty_q()
             row[prior_idx] = PRIOR_Q
             q[row_key] = row
-            example[row_key] = (risk, blast)
-
-        # what each action would earn here, after the hard overrides
-        earned = {a: _reward(_enforce_overrides(a, risk, blast), risk, blast) for a in ACTIONS}
-        best = max(earned.values())
-
-        action = _enforce_overrides(ACTIONS[_greedy_action(row, prior_idx)], risk, blast)
-        reward = _reward(action, risk, blast)
-        idx = ACTION_IDX[action]
-        row[idx] += ALPHA * (reward - row[idx])
+            example[row_key] = (risk, blast, branch)
+        reward = learn(row, prior_idx)
         visits[row_key] = visits.get(row_key, 0) + 1
 
-        if rng.random() < explore_rate:
-            other = _enforce_overrides(rng.choice(ACTIONS), risk, blast)
-            if other != action:
-                j = ACTION_IDX[other]
-                row[j] += ALPHA * (_reward(other, risk, blast) - row[j])
+        scratch_reward = learn(blank.setdefault(state_key, _empty_q()), pass_idx)
+        base_reward = earned[_enforce_overrides(ACTIONS[prior_idx], risk, blast)]
 
-        base_action = _enforce_overrides(ACTIONS[prior_idx], risk, blast)
-        base_reward = _reward(base_action, risk, blast)
-
-        win["r"] += reward
+        for key, value in (("r", reward), ("br", base_reward), ("sr", scratch_reward)):
+            win[key] += value
         win["opt"] += reward >= best - 1e-9
-        win["br"] += base_reward
         win["bopt"] += base_reward >= best - 1e-9
-        win["n"] += 1
+        win["sopt"] += scratch_reward >= best - 1e-9
+        n_win += 1
         if ep % step == 0 or ep == episodes:
-            n = win["n"]
             curve.append({
                 "episode": ep,
-                "reward": round(win["r"] / n, 4),
-                "optimal_rate": round(win["opt"] / n, 4),
-                "baseline_reward": round(win["br"] / n, 4),
-                "baseline_optimal_rate": round(win["bopt"] / n, 4),
+                "reward": round(win["r"] / n_win, 4),
+                "optimal_rate": round(win["opt"] / n_win, 4),
+                "baseline_reward": round(win["br"] / n_win, 4),
+                "baseline_optimal_rate": round(win["bopt"] / n_win, 4),
+                "scratch_reward": round(win["sr"] / n_win, 4),
+                "scratch_optimal_rate": round(win["sopt"] / n_win, 4),
             })
-            for k in totals:
+            for k in keys:
                 totals[k] += win[k]
-            win = {"r": 0.0, "opt": 0, "br": 0.0, "bopt": 0, "n": 0}
+            win = dict.fromkeys(keys, 0.0)
+            n_win = 0
 
     changes: list[dict] = []
     for row_key, row in q.items():
@@ -688,15 +718,20 @@ def simulate_training(episodes: int = 20000, seed: int = 7, explore_rate: float 
         learned_idx = _greedy_action(row, prior_idx)
         if learned_idx == prior_idx:
             continue
-        risk, blast = example[row_key]
+        risk, blast, branch = example[row_key]
+        before = _enforce_overrides(ACTIONS[prior_idx], risk, blast)
+        after = _enforce_overrides(ACTIONS[learned_idx], risk, blast)
+        if before == after:
+            continue                       # the hard override makes them the same decision
         changes.append({
             "state": state_key,
             "features": describe_state(state_key),
-            "prior": ACTIONS[prior_idx],
+            "prior": before,
             "prior_source": "seed" if _SEED_ACTION.get(state_key) == prior_idx else "rule",
-            "learned": ACTIONS[learned_idx],
-            "prior_reward": _reward(_enforce_overrides(ACTIONS[prior_idx], risk, blast), risk, blast),
-            "learned_reward": _reward(_enforce_overrides(ACTIONS[learned_idx], risk, blast), risk, blast),
+            "learned": after,
+            "prior_reward": _reward(before, risk, blast, branch),
+            "learned_reward": _reward(after, risk, blast, branch),
+            "more_cautious": _CAUTION[after] > _CAUTION[before],
             "visits": visits.get(row_key, 0),
         })
     changes.sort(key=lambda c: -c["visits"])
@@ -707,14 +742,21 @@ def simulate_training(episodes: int = 20000, seed: int = 7, explore_rate: float 
         "seed": seed,
         "explore_rate": explore_rate,
         "curve": curve,
-        "rows_seen": len(q),
+        "states_seen": len(blank),
+        "state_space": 4 * 4 * 4 * 2 * 3 * 3,
         "rows_changed": len(changes),
-        "changes": changes[:12],
-        "start": {"reward": first["reward"], "optimal_rate": first["optimal_rate"]},
-        "end": {"reward": last["reward"], "optimal_rate": last["optimal_rate"]},
+        "changes": changes[:10],
+        "learning": {
+            "start": first["optimal_rate"], "end": last["optimal_rate"],
+            "reward": round(totals["r"] / episodes, 4),
+        },
+        "scratch": {
+            "start": first["scratch_optimal_rate"], "end": last["scratch_optimal_rate"],
+            "reward": round(totals["sr"] / episodes, 4),
+        },
         "baseline": {
-            "reward": round(totals["br"] / episodes, 4),
             "optimal_rate": round(totals["bopt"] / episodes, 4),
+            "reward": round(totals["br"] / episodes, 4),
         },
         "hyperparameters": {"alpha": ALPHA, "gamma": GAMMA, "prior_q": PRIOR_Q},
         "took_ms": int((time.perf_counter() - t0) * 1000),

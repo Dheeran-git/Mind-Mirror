@@ -112,6 +112,44 @@ export interface RlTableRow {
   visits: number;
 }
 
+export interface RlTrainingPoint {
+  episode: number;
+  reward: number;
+  optimal_rate: number;
+  baseline_reward: number;
+  baseline_optimal_rate: number;
+  scratch_reward: number;
+  scratch_optimal_rate: number;
+}
+
+export interface RlTrainingChange {
+  state: string;
+  features: Record<string, string>;
+  prior: Action;
+  prior_source: "seed" | "rule";
+  learned: Action;
+  prior_reward: number;
+  learned_reward: number;
+  more_cautious: boolean;
+  visits: number;
+}
+
+export interface RlTraining {
+  episodes: number;
+  seed: number;
+  explore_rate: number;
+  curve: RlTrainingPoint[];
+  states_seen: number;
+  state_space: number;
+  rows_changed: number;
+  changes: RlTrainingChange[];
+  learning: { start: number; end: number; reward: number };
+  scratch: { start: number; end: number; reward: number };
+  baseline: { optimal_rate: number; reward: number };
+  hyperparameters: Record<string, number>;
+  took_ms: number;
+}
+
 export interface RlTable {
   visits: number;
   rows_seen: number;

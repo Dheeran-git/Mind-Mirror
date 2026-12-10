@@ -283,6 +283,23 @@ def rl_reset() -> dict:
     return rl_agent.snapshot(limit=0)
 
 
+@app.post("/api/rl/train")
+def rl_train(body: dict = Body(default={})) -> dict:
+    """Run Q-learning on synthetic pushes and return the learning curves.
+    A sandbox: the live agent's table is not read or changed."""
+    def number(key: str, default: float, cast=float) -> float:
+        try:
+            return cast(body.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return rl_agent.simulate_training(
+        episodes=int(number("episodes", 20000, int)),
+        seed=int(number("seed", 7, int)),
+        explore_rate=number("explore_rate", 0.5),
+    )
+
+
 @app.get("/api/blame")
 def get_blame() -> dict:
     return {"authors": blame_intel.all_authors(config.BLAME_PATH)}

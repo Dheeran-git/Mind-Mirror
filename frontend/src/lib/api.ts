@@ -5,6 +5,7 @@ import type {
   Health,
   HistoryEntry,
   RlTable,
+  RlTraining,
   Scenario,
 } from "./types";
 
@@ -70,6 +71,11 @@ export const api = {
   clearHistory: () => json<{ ok: boolean }>("/api/history/clear", { method: "POST" }),
   rlTable: (limit = 60) => json<RlTable>(`/api/rl/table?limit=${limit}`),
   rlReset: () => json<RlTable>("/api/rl/reset", { method: "POST" }),
+  rlTrain: (episodes = 20000, seed = 7) =>
+    json<RlTraining>("/api/rl/train", {
+      method: "POST",
+      body: JSON.stringify({ episodes, seed }),
+    }),
   demoReset: () =>
     json<{ ok: boolean; debt: DebtState; authors: BlameAuthor[]; rl: RlTable }>("/api/demo/reset", {
       method: "POST",

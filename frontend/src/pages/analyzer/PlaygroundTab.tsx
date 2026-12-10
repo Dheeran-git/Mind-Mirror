@@ -14,6 +14,7 @@ import { ScenarioLauncher } from "@/components/analyzer/ScenarioLauncher";
 import { PipelineAnimation } from "@/components/analyzer/PipelineAnimation";
 import { AnalysisResult } from "@/components/analyzer/AnalysisResult";
 import { RlTableCard } from "@/components/analyzer/RlTableCard";
+import { RlTrainingCard } from "@/components/analyzer/RlTrainingCard";
 import { ActionLog } from "@/components/analyzer/ActionLog";
 import { TabHeader } from "./shared";
 
@@ -210,6 +211,8 @@ export function PlaygroundTab() {
         <RlTableCard table={table} onReset={forgetRl} busy={resetting} />
         <ActionLog entries={history} />
       </div>
+
+      <RlTrainingCard />
     </motion.div>
   );
 }

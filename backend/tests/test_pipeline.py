@@ -218,6 +218,57 @@ def test_row_visits_survive_a_restart():
     assert _post(client, SQLI, author="dev10")["rl"]["row_visits"] == 11
 
 
+# ---------------------------------------------------------- training run
+
+def test_training_run_learns_and_leaves_the_live_agent_alone():
+    client = TestClient(app)
+    _post(client, SQLI)
+    before = client.get("/api/rl/table").json()
+    out = client.post("/api/rl/train", json={"episodes": 20000, "seed": 3}).json()
+    assert client.get("/api/rl/table").json() == before          # a sandbox
+
+    assert out["episodes"] == 20000 and len(out["curve"]) == 40
+    assert [c["episode"] for c in out["curve"]] == sorted(c["episode"] for c in out["curve"])
+    # the agent with priors is right from the first decision and gets better
+    assert out["learning"]["start"] >= 0.75
+    assert out["learning"]["end"] >= out["baseline"]["optimal_rate"]
+    # the one without priors starts far behind and closes most of the gap
+    assert out["scratch"]["start"] < out["learning"]["start"] - 0.15
+    assert out["scratch"]["end"] > out["scratch"]["start"] + 0.2
+    # everything it changed pays better under the reward function
+    assert out["rows_changed"] >= 1
+    assert all(c["learned_reward"] > c["prior_reward"] for c in out["changes"])
+    assert all(c["prior"] != c["learned"] for c in out["changes"])
+
+
+def test_training_run_is_reproducible_and_bounded():
+    a = rl_agent.simulate_training(2000, seed=11)
+    b = rl_agent.simulate_training(2000, seed=11)
+    a.pop("took_ms"), b.pop("took_ms")
+    assert a == b
+    assert rl_agent.simulate_training(1, seed=1)["episodes"] == 100        # floor
+    assert rl_agent.simulate_training(2000, seed=11, explore_rate=7)["explore_rate"] == 1.0
+    # without exploration nothing but the action taken is ever learned about,
+    # so the agent can only leave a prior that earns a negative reward
+    frozen = rl_agent.simulate_training(4000, seed=5, explore_rate=0.0)
+    assert all(c["prior_reward"] < 0 for c in frozen["changes"])
+
+
+def test_reward_weighs_context():
+    risk = {"risk_score": 45, "severity": "medium", "exposed_secrets": False}
+    calm, wide = {"user_impact_pct": 10}, {"user_impact_pct": 90}
+    r = rl_agent._reward
+    # the same medium finding: a suggestion is enough on a feature branch...
+    assert r("SUGGEST_FIX", risk, calm, "feature/x") == r("ALERT_TEAM", risk, calm, "feature/x")
+    # ...but on main, or with most sessions exposed, alerting the team pays more
+    assert r("ALERT_TEAM", risk, calm, "main") > r("SUGGEST_FIX", risk, calm, "main")
+    assert r("ALERT_TEAM", risk, wide, "feature/x") > r("SUGGEST_FIX", risk, wide, "feature/x")
+    assert r("PASS", risk, calm, "main") < r("PASS", risk, calm, "feature/x") < 0
+    # secrets: nothing but a block is acceptable anywhere
+    leaked = {"risk_score": 100, "severity": "critical", "exposed_secrets": True}
+    assert r("BLOCK_BUILD", leaked, calm) == 1.0 and r("ALERT_TEAM", leaked, calm) == -1.0
+
+
 # ------------------------------------------------------------- seed data
 
 def test_seeded_history_gives_the_documented_weights():
