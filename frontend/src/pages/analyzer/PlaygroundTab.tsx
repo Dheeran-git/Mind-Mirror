@@ -14,7 +14,7 @@ import { ScenarioLauncher } from "@/components/analyzer/ScenarioLauncher";
 import { PipelineAnimation } from "@/components/analyzer/PipelineAnimation";
 import { AnalysisResult } from "@/components/analyzer/AnalysisResult";
 import { RlTableCard } from "@/components/analyzer/RlTableCard";
-import { RlTrainingCard } from "@/components/analyzer/RlTrainingCard";
+import { RL_CHANGED } from "@/components/analyzer/AgentPanel";
 import { ActionLog } from "@/components/analyzer/ActionLog";
 import { TabHeader } from "./shared";
 
@@ -53,8 +53,10 @@ export function PlaygroundTab() {
     api.scenarios().then((s) => mounted && setScenarios(s.scenarios)).catch(() => {});
     api.health().then((h) => mounted && setHealth(h)).catch(() => {});
     refreshTable();
+    window.addEventListener(RL_CHANGED, refreshTable);
     return () => {
       mounted = false;
+      window.removeEventListener(RL_CHANGED, refreshTable);
     };
   }, [refreshTable]);
 
@@ -129,7 +131,7 @@ export function PlaygroundTab() {
     setResetting(true);
     try {
       setTable(await api.rlReset());
-      toast.push("The RL agent is back to its priors.");
+      toast.push("The RL agent is back on the hand-written rules.");
     } catch {
       toast.push("Reset failed. Is the backend reachable?");
     } finally {
@@ -212,7 +214,6 @@ export function PlaygroundTab() {
         <ActionLog entries={history} />
       </div>
 
-      <RlTrainingCard />
     </motion.div>
   );
 }
@@ -251,8 +252,8 @@ function EngineStatus({ health }: { health: Health | null }) {
                 ? "scenario 3 is scripted, the others ask Claude"
                 : "scenario 3 is scripted"}
           </Chip>
-          <Chip tone="success" outline>
-            RL agent · Q-learning{health.rl_exploring ? " · exploring" : ""}
+          <Chip tone={health.rl_policy === "trained" ? "success" : "neutral"} outline>
+            RL agent · {health.rl_policy === "trained" ? "trained policy deployed" : "hand-written rules (nothing deployed)"}
           </Chip>
           <Chip tone={health.github_enabled ? "success" : "neutral"} outline>
             GitHub sign-in {health.github_enabled ? "ready" : "not configured"}

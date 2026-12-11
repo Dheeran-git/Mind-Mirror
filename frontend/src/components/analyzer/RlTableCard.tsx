@@ -1,4 +1,4 @@
-import { Brain, RotateCcw } from "lucide-react";
+import { Brain, GraduationCap, RotateCcw } from "lucide-react";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
 import { Button } from "@/components/ui/Button";
@@ -15,8 +15,8 @@ function describe(row: RlTableRow): string {
   return parts.filter(Boolean).join(" · ");
 }
 
-/** The Q-table as it stands: which states the agent has met, what it started
- *  from in each, and what it prefers now. */
+/** The live RL agent: which policy it follows, the states it has met while
+ *  running, and what it chooses in each. */
 export function RlTableCard({
   table,
   onReset,
@@ -27,37 +27,46 @@ export function RlTableCard({
   busy?: boolean;
 }) {
   const rows = table?.rows.slice(0, MAX_ROWS) ?? [];
-  const hp = table?.hyperparameters;
+  const policy = table?.policy;
+  const trained = policy?.source === "trained";
   return (
     <Card>
       <CardHeader
         icon={<Brain className="w-4 h-4" strokeWidth={1.75} />}
-        title="What the RL agent has learned"
-        subtitle="Tabular Q-learning. Each state starts from a rule-based prior; every decision nudges the value of the action taken toward the reward it earned."
+        title="The RL agent on this gate"
+        subtitle={
+          trained
+            ? "Follows a policy trained in the RL lab wherever training gave it enough samples, and the hand-written rules elsewhere."
+            : "No trained policy is deployed, so it returns the hand-written rules. Train one in the RL lab and deploy it."
+        }
       />
       <CardBody className="pt-1">
         {!table ? (
-          <div className="text-[13px] text-ink-3">Loading the table…</div>
+          <div className="text-[13px] text-ink-3">Loading…</div>
         ) : (
           <>
             <div className="flex flex-wrap gap-2 mb-3">
+              <Chip tone={trained ? "success" : "neutral"} dot>
+                {trained ? policy?.label : "hand-written rules"}
+              </Chip>
+              {trained && policy?.reward_per_push != null && (
+                <Chip tone="neutral" outline>
+                  {policy.reward_per_push.toFixed(3)} per push in simulation · rules{" "}
+                  {policy.rules_reward_per_push?.toFixed(3)}
+                </Chip>
+              )}
               <Chip tone="neutral" outline>
-                {table.visits} decision{table.visits === 1 ? "" : "s"} learned from
+                {table.visits} decision{table.visits === 1 ? "" : "s"} · {table.rows_seen} of{" "}
+                {table.state_space.toLocaleString()} states met
               </Chip>
-              <Chip tone="neutral" outline>
-                {table.rows_seen} of {table.state_space.toLocaleString()} states visited
-              </Chip>
-              <Chip tone={table.rows_changed > 0 ? "amber" : "neutral"} outline>
-                {table.rows_changed} moved off their prior
-              </Chip>
-              <Chip tone={table.exploring ? "info" : "neutral"} outline>
-                exploration {table.exploring ? "on" : "off"}
+              <Chip tone={table.feedback > 0 ? "amber" : "neutral"} outline>
+                {table.feedback} verdict{table.feedback === 1 ? "" : "s"} from people
               </Chip>
             </div>
 
             {rows.length === 0 ? (
               <div className="text-[13px] text-ink-3">
-                Nothing learned yet. Analyze a push and its state appears here.
+                Nothing met yet. Analyze a push and its state appears here.
               </div>
             ) : (
               <div className="overflow-x-auto scroll-tame">
@@ -65,15 +74,15 @@ export function RlTableCard({
                   <thead>
                     <tr className="text-left text-[11px] uppercase tracking-wider text-ink-3">
                       <th className="font-medium py-1.5 pr-3">State</th>
-                      <th className="font-medium py-1.5 pr-3">Started from</th>
-                      <th className="font-medium py-1.5 pr-3">Prefers now</th>
-                      <th className="font-medium py-1.5 pr-3 text-right">Value</th>
-                      <th className="font-medium py-1.5 text-right">Visits</th>
+                      <th className="font-medium py-1.5 pr-3">Rules say</th>
+                      <th className="font-medium py-1.5 pr-3">Agent chooses</th>
+                      <th className="font-medium py-1.5 pr-3">Decided by</th>
+                      <th className="font-medium py-1.5 text-right">Met</th>
                     </tr>
                   </thead>
                   <tbody>
                     {rows.map((r) => (
-                      <tr key={`${r.state}|${r.prior}`} className="border-t border-border align-top">
+                      <tr key={r.state} className="border-t border-border align-top">
                         <td className="py-2 pr-3 text-ink-2">
                           <div>{describe(r)}</div>
                           <div className="font-mono text-[11px] text-ink-4">({r.state})</div>
@@ -88,10 +97,14 @@ export function RlTableCard({
                           <Chip tone={(actionCopy[r.best]?.tone as Tone) ?? "neutral"} dot>
                             {r.best}
                           </Chip>
-                          {r.changed && <div className="text-[11px] text-amber-700 mt-0.5">learned</div>}
                         </td>
-                        <td className="py-2 pr-3 text-right font-mono tabular text-ink-2">
-                          {(r.q_values[r.best] ?? 0).toFixed(2)}
+                        <td className="py-2 pr-3 text-ink-2 whitespace-nowrap">
+                          {r.source === "trained" ? "trained policy" : "rules"}
+                          {r.verdicts > 0 && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                              + {r.verdicts} verdict{r.verdicts === 1 ? "" : "s"}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2 text-right font-mono tabular text-ink-2">{r.visits}</td>
                       </tr>
@@ -101,16 +114,15 @@ export function RlTableCard({
               </div>
             )}
 
-            <div className="mt-3 flex items-center gap-3 flex-wrap">
-              {hp && (
-                <span className="text-[11px] text-ink-4 font-mono">
-                  learning rate α {hp.alpha} · discount γ {hp.gamma} · prior head start {hp.prior_q}
-                </span>
-              )}
+            <div className="mt-3 flex items-center gap-2 flex-wrap">
+              <Button size="sm" variant="secondary" onClick={() => (window.location.hash = "#rl")}>
+                <GraduationCap className="w-3.5 h-3.5" strokeWidth={1.75} />
+                Open the RL lab
+              </Button>
               {onReset && (
                 <Button size="sm" variant="ghost" className="ml-auto" onClick={onReset} disabled={busy}>
                   <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Forget what it learned
+                  Back to the rules, forget verdicts
                 </Button>
               )}
             </div>

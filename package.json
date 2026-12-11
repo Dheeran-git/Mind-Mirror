@@ -14,6 +14,7 @@
     "test": "node scripts/run_python.mjs -m pytest backend/tests -q",
     "test:scenarios": "node scripts/run_smoke.mjs",
     "reset-demo": "node scripts/run_python.mjs -m backend.preflight --offline --reset",
+    "rl-report": "node scripts/run_python.mjs -m backend.rl_report",
     "typecheck": "npm --prefix frontend run typecheck"
   },
   "devDependencies": {

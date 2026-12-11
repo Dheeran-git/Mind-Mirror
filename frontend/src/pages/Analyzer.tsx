@@ -13,9 +13,11 @@ import { CodeQualityTab } from "./analyzer/CodeQualityTab";
 import { AutoAISuggestionsTab } from "./analyzer/AutoAISuggestionsTab";
 import { AIExploitationTab } from "./analyzer/AIExploitationTab";
 import { PlaygroundTab } from "./analyzer/PlaygroundTab";
+import { RlLabTab } from "./analyzer/RlLabTab";
 
 const VALID_TABS = new Set([
   "#playground",
+  "#rl",
   "#overview",
   "#flow",
   "#analysis",
@@ -51,6 +53,7 @@ export default function Analyzer() {
     <AppShell>
       <div className="max-w-app mx-auto px-8 py-8 flex flex-col gap-8">
         {tab === "#playground" && <PlaygroundTab />}
+        {tab === "#rl" && <RlLabTab />}
         {tab === "#overview" && <OverviewTab />}
         {tab === "#flow" && <FlowGraphTab />}
         {tab === "#analysis" && <AnalysisTab />}

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/Button";
 import {
   Bug,
   Github,
+  GraduationCap,
   History,
   LayoutDashboard,
   Network,
@@ -30,6 +31,7 @@ type NavItem = {
 
 const TRY_NAV: NavItem[] = [
   { icon: TerminalSquare, label: "Playground", hash: "#playground", hint: "Paste code and run the whole pipeline. No sign-in needed" },
+  { icon: GraduationCap, label: "RL lab", hash: "#rl", hint: "Train the gate's RL agent in a simulated release gate, compare it with the exact optimum, deploy it" },
 ];
 
 const DASHBOARD_NAV: NavItem[] = [

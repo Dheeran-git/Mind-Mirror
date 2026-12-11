@@ -1,0 +1,82 @@
+# Runs what a person runs after cloning, on Windows and on Linux:
+# setup, the test suite, the frontend build, the preflight, the app started in
+# production mode, and the two things only a real network can show (the live
+# OSV.dev lookup and the GitHub read path, against this repository).
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, python: "3.12" }
+          - { os: ubuntu-latest, python: "3.12" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Setup (npm run setup)
+        run: npm run setup
+
+      - name: Backend tests
+        run: npm test
+
+      - name: Frontend typecheck and build
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Preflight
+        run: |
+          set -o pipefail
+          npm run preflight -- --no-llm | tee preflight.txt
+          node scripts/ci_annotate.mjs "Preflight on ${{ matrix.os }}" preflight.txt
+
+      - name: Live OSV.dev lookup and the GitHub read path
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          node scripts/run_python.mjs scripts/ci_live_checks.py | tee live.txt
+          node scripts/ci_annotate.mjs "Live checks on ${{ matrix.os }}" live.txt
+
+      - name: Start in production mode and probe it
+        run: |
+          set -o pipefail
+          npm run start > server.log 2>&1 &
+          node scripts/run_python.mjs scripts/ci_probe_server.py | tee probe.txt
+          node scripts/ci_annotate.mjs "Running server on ${{ matrix.os }}" probe.txt
+
+      - name: Server log (on failure)
+        if: failure()
+        run: cat server.log || true

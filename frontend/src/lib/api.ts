@@ -4,8 +4,14 @@ import type {
   DebtState,
   Health,
   HistoryEntry,
+  RlArm,
+  RlEnv,
+  RlFeedback,
+  RlParams,
+  RlPolicyInfo,
+  RlRun,
   RlTable,
-  RlTraining,
+  RlVerdict,
   Scenario,
 } from "./types";
 import { describeHttpError, request } from "./httpError";
@@ -64,10 +70,23 @@ export const api = {
   clearHistory: () => json<{ ok: boolean }>("/api/history/clear", { method: "POST" }),
   rlTable: (limit = 60) => json<RlTable>(`/api/rl/table?limit=${limit}`),
   rlReset: () => json<RlTable>("/api/rl/reset", { method: "POST" }),
-  rlTrain: (episodes = 20000, seed = 7) =>
-    json<RlTraining>("/api/rl/train", {
+  rlEnv: () => json<RlEnv>("/api/rl/env"),
+  /** Train an agent in the simulated gate. A sandbox until `rlDeploy`. */
+  rlTrain: (params: Partial<RlParams>) =>
+    json<RlRun>("/api/rl/train", { method: "POST", body: JSON.stringify(params) }),
+  rlDeploy: (run_id: string) =>
+    json<{ policy: RlPolicyInfo; table: RlTable }>("/api/rl/deploy", {
       method: "POST",
-      body: JSON.stringify({ episodes, seed }),
+      body: JSON.stringify({ run_id }),
+    }),
+  rlUndeploy: () => json<{ policy: RlPolicyInfo; table: RlTable }>("/api/rl/undeploy", { method: "POST" }),
+  rlFeedback: (body: { state: string; action: string; verdict: RlVerdict; prior?: string }) =>
+    json<RlFeedback>("/api/rl/feedback", { method: "POST", body: JSON.stringify(body) }),
+  /** One arm of an experiment: one value of one setting, trained with `seeds` seeds. */
+  rlArm: (kind: string, arm: number, params: Partial<RlParams>, seeds: number) =>
+    json<RlArm>("/api/rl/experiment", {
+      method: "POST",
+      body: JSON.stringify({ kind, arm, params, seeds }),
     }),
   demoReset: () =>
     json<{ ok: boolean; debt: DebtState; authors: BlameAuthor[]; rl: RlTable }>("/api/demo/reset", {

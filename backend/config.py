@@ -139,11 +139,6 @@ else:
         or os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip()
     )
 
-# RL agent exploration. Off unless explicitly enabled: the agent always returns
-# its best-known action. When on, it also learns about actions it did not take,
-# so over time its reward function, not the decision matrix, shapes the policy.
-RL_EXPLORE = _flag("RL_EXPLORE")
-
 # Dependency scanning: look packages up in the live OSV.dev database, falling
 # back to the bundled advisory snapshot when it cannot be reached.
 # SCA_ONLINE=false uses the snapshot only (nothing leaves this machine).

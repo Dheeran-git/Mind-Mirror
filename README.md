@@ -58,10 +58,25 @@ scanner instead of code.
 | 4. 15 minutes to the deadline | `AUTO_FIX` | the deadline | A one-line fix is applied instead of blocking the release |
 | 5. 16 hours to the deadline | `STAGED_DEPLOY` | the deadline | A canary rollout at 02:00, 5% → 25% → 100% |
 
-**The RL agent.** *What the RL agent has learned* lists its Q-table row by row,
-and *Watch the RL agent learn* runs 20,000 synthetic pushes in a sandbox and
-plots three agents: the fixed rules, the rules plus Q-learning, and Q-learning
-from scratch.
+**The RL lab** (sidebar, no sign-in) is where the gate's RL agent is trained:
+
+1. *The problem* describes the release gate as a Markov decision process:
+   state, actions, reward, and how an author's history moves with the way
+   they are treated.
+2. *Train* runs Q-learning (or SARSA, Expected SARSA, Double Q-learning) for
+   60,000 simulated sprints in about a second and draws the learning curve
+   against two exact reference lines: the hand-written rules (0.460 reward per
+   push) and the provable optimum (0.581). The default run ends at 0.563.
+3. *What it learned* shows the policy as a map, next to the rules and the
+   exact optimum, and the states where it departs from the rules.
+4. *Experiments* vary one setting (discount factor, algorithm, step size,
+   exploration, starting point) over several seeds.
+5. *Deploy to the gate* makes the trained policy the one that judges real
+   pushes. Each RL decision in the Playground then shows its learned values,
+   with four buttons to tell the agent whether it was right.
+
+Until a policy is deployed, the RL agent returns the hand-written rules, so
+the five scenarios above behave the same on every fresh start.
 
 **Your own repositories** (after signing in with GitHub): pick a repository in
 the top bar. MindMirror analyses the latest commit and scans the default
@@ -87,7 +102,7 @@ code + author + branch + deadline
   → flow graph         how untrusted input reaches a dangerous call
   → blast radius       which services and how many sessions are exposed
   → author history     has this author shipped this kind of bug recently
-  → RL agent           Q-learning over the scanner's numbers        (about 1 ms)
+  → RL agent           a trained policy over the scanner's numbers  (about 1 ms)
     LLM agent          Claude, reading the code and the context     (one API call)
   → arbiter            agree → done; disagree → one rule decides
   → deployment window  tight (< 2 h) or comfortable; fix or canary plan
@@ -121,9 +136,11 @@ Real, computed from the input every time:
 - **Code quality.** Exact cyclomatic complexity for Python (from the syntax
   tree), estimated for other languages; documentation coverage, antipatterns,
   duplicated blocks.
-- **The RL agent.** Tabular Q-learning over 1,152 states that starts from a
-  decision matrix and 37 expert examples, updates on every decision, and is
-  never random.
+- **The RL agent's learning.** Tabular temporal-difference learning over
+  1,152 states, implemented from scratch, warm-started from a decision matrix
+  and 37 expert examples, and checked against the exact optimum of its
+  environment. The environment itself is a simulation with stated
+  assumptions, not incident data ([PROJECT.md §7](PROJECT.md#7-the-rl-agent--how-it-works)).
 - **The LLM agent.** One Claude request per decision, with the code in the
   prompt. Each answer is labelled with the model that gave it.
 - **GitHub.** Sign-in, repository list, commit analysis, repository scan, and
@@ -140,12 +157,13 @@ answer.
 | Command | What it does |
 |---|---|
 | `npm run setup` | One-time install. Safe to run again |
-| `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, OSV and GitHub |
+| `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, RL training, OSV and GitHub |
 | `npm run dev` | Backend (auto-reload) and frontend dev server |
 | `npm run build` then `npm run start` | Production build served by the backend alone on http://localhost:8000 |
-| `npm test` | The backend test suite (479 tests, no network or key needed) |
+| `npm test` | The backend test suite (542 tests, no network or key needed) |
 | `npm run test:scenarios` | The five scenarios against the running backend |
-| `npm run reset-demo` | Empty history, starting risk debt, seeded authors, untrained RL agent |
+| `npm run reset-demo` | Empty history, starting risk debt, seeded authors, RL agent back on the rules |
+| `npm run rl-report` | Every RL result as tables: reference values, a training run, all experiments |
 | `npm run typecheck` | TypeScript check of the frontend |
 
 ## Configuration
@@ -161,7 +179,6 @@ Everything lives in `.env` (see `.env.example` for the full list).
 | `LLM_SEND_CODE` | `true` | `false`: the LLM sees the scan report only and the code never leaves the machine |
 | `SCENARIO_LLM` | `live` | `simulate`: the five scenarios always use the simulator, so every run is identical |
 | `SCA_ONLINE` | `true` | `false`: dependency lookups use the bundled snapshot only |
-| `RL_EXPLORE` | `false` | `true`: the RL agent also learns about actions it did not take |
 | `GITHUB_CLIENT_ID` | none | Client ID of a GitHub OAuth app with Device Flow enabled |
 
 ### GitHub sign-in (one-time)
@@ -194,7 +211,7 @@ Run `npm run preflight` first: it names the problem and the fix.
 
 ## Tests and evaluation
 
-`npm test` runs 479 tests: the scanner on some 130 vulnerable and benign
+`npm test` runs 542 tests: the scanner on some 130 vulnerable and benign
 snippets, the decision rules, the RL agent, the request shapes sent to Claude,
 dependency lookups, code quality, the HTTP surface and settings handling.
 
@@ -218,14 +235,16 @@ backend/
     code_quality.py       complexity, documentation, antipatterns, duplicates
     ast_parser.py         the layered risk-flow graph of one file
     blast_radius.py       service map and impact
-    rl_agent.py           Q-learning agent, its table, the training run
+    rl_env.py             the release gate as a Markov decision process, solved exactly
+    rl_train.py           Q-learning, SARSA, Expected SARSA, Double Q-learning; experiments
+    rl_agent.py           the RL agent in the gate: rules, deployed policy, people's verdicts
     llm_agent.py          Claude agent, simulator, request-shape fallback
     arbiter.py            settles a disagreement between the agents
     deploy_window.py · rollback.py · debt_tracker.py · blame_intel.py
     sarif_ingest.py       findings from another scanner's SARIF report
     github.py · github_visualize.py   GitHub API, repository scan, import graph
   data/scenarios.json     the five demo scenarios
-  tests/                  479 tests
+  tests/                  542 tests
 frontend/src/
   pages/                  landing page · analyzer and its ten tabs
   components/analyzer/    decision banner, flow graph, agents, debate, RL table, …

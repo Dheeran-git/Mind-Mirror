@@ -1,10 +1,15 @@
+import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { Brain, Gauge, Info, Zap } from "lucide-react";
+import { api } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/Card";
 import { Chip } from "@/components/ui/Chip";
-import type { AgentDecision, Action } from "@/lib/types";
+import type { AgentDecision, Action, RlFeedback, RlVerdict } from "@/lib/types";
 import { actionCopy, cx, toneClasses, type Tone } from "@/lib/format";
 import { fadeUp, stagger } from "@/lib/motion";
+
+/** Fired on `window` when a verdict has changed what the RL agent holds. */
+export const RL_CHANGED = "mindmirror:rl-changed";
 
 const SIMULATOR = "simulation/rules@v1";
 const SCRIPTED = "simulation/scripted-scenario";
@@ -30,7 +35,11 @@ export function AgentPanel({ rl, llm, provider }: { rl: AgentDecision; llm: Agen
       <motion.div variants={fadeUp}>
         <AgentCard
           title="RL agent"
-          subtitle="Q-learning · sees the scanner's numbers only"
+          subtitle={
+            rl.policy?.source === "trained"
+              ? `${rl.policy.label} · sees the scanner's numbers only`
+              : "Hand-written rules, no trained policy deployed · sees the scanner's numbers only"
+          }
           icon={<Zap className="w-4 h-4" strokeWidth={1.75} />}
           decision={rl}
           flavour="rl"
@@ -128,18 +137,50 @@ function AgentCard({
   );
 }
 
-/** The row of the Q-table this decision came from: one bar per action. */
+/** What the RL agent weighed in this state: one bar per action, and a way
+ *  for a person to say whether the decision was right. */
 export function QValues({ decision }: { decision: AgentDecision }) {
-  const q = decision.q_values;
+  const [reply, setReply] = useState<RlFeedback | null>(null);
+  const [sending, setSending] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const stateKey = decision.state?.key;
+  useEffect(() => {
+    setReply(null);
+    setFailed(null);
+  }, [stateKey, decision.action, decision.visits]);
+
+  const q = reply?.q_values ?? decision.q_values;
   if (!q) return null;
   const entries = Object.entries(q);
-  const span = Math.max(0.5, ...entries.map(([, v]) => Math.abs(v)));
+  const values = entries.map(([, v]) => v);
+  // Start the bars a little below the lowest value: the differences between
+  // actions are what matters here, not their distance from zero.
+  const top = Math.max(...values);
+  const low = Math.min(...values) - 0.25 * Math.max(0.4, top - Math.min(...values));
+  const span = top - low;
   const prior = decision.prior?.action;
+  const trained = decision.policy?.source === "trained";
+  const leading = reply?.after ?? decision.learned_action ?? decision.action;
+
+  const send = async (verdict: RlVerdict) => {
+    if (!stateKey) return;
+    setSending(true);
+    setFailed(null);
+    try {
+      setReply(await api.rlFeedback({ state: stateKey, action: decision.action, verdict, prior }));
+      window.dispatchEvent(new Event(RL_CHANGED));       // anything showing the agent's state can refresh
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
   return (
     <div className="mt-4 rounded-md border border-border bg-surface-2 p-3">
       <div className="flex items-center justify-between gap-2 mb-2">
         <span className="text-[11px] uppercase tracking-wider text-ink-3 font-medium">
-          Learned values for this state
+          {trained ? "Learned values for this state" : "No learned values for this state: the rules decide"}
         </span>
         {decision.state && (
           <span className="font-mono text-[11px] text-ink-4" title="risk, severity, blast, secrets, blame, branch">
@@ -149,48 +190,75 @@ export function QValues({ decision }: { decision: AgentDecision }) {
       </div>
       <ul className="flex flex-col gap-1 list-none p-0 m-0">
         {entries.map(([action, value]) => {
-          const chosen = action === decision.action;
-          const width = `${Math.round((Math.abs(value) / span) * 100)}%`;
+          const chosen = action === leading;
+          const unsure = decision.trusted ? decision.trusted[action] === false : false;
+          const width = `${Math.max(2, Math.round(((value - low) / span) * 100))}%`;
           return (
-            <li key={action} className="grid grid-cols-[100px_1fr_40px_34px] items-center gap-2 text-[11px]">
+            <li key={action} className="grid grid-cols-[100px_1fr_40px_64px] items-center gap-2 text-[11px]">
               <span className={cx("font-mono truncate", chosen ? "text-ink-1 font-semibold" : "text-ink-3")}>
                 {action}
               </span>
               <span className="h-1.5 rounded-pill bg-surface-3 overflow-hidden">
                 <span
-                  className={cx(
-                    "block h-full rounded-pill",
-                    value < 0 ? "bg-danger" : chosen ? "bg-accent" : "bg-ink-4"
-                  )}
+                  className={cx("block h-full rounded-pill", chosen ? "bg-accent" : "bg-ink-4", unsure && "opacity-40")}
                   style={{ width }}
                 />
               </span>
               <span className={cx("font-mono tabular text-right", chosen ? "text-ink-1" : "text-ink-3")}>
                 {value.toFixed(2)}
               </span>
-              <span className="text-[10px] text-ink-4" title="The action this state started from">
-                {action === prior ? "prior" : ""}
+              <span className="text-[10px] text-ink-4 truncate">
+                {action === prior ? "rules" : unsure ? "few samples" : ""}
               </span>
             </li>
           );
         })}
       </ul>
       <div className="mt-2 text-[11px] text-ink-4 leading-[1.5]">
+        {trained
+          ? "Values are the discounted reward the trained table expects from each action, plus any verdicts from people."
+          : "The rules' action starts at 1 and the others at 0; verdicts from people move them."}
         {decision.row_visits != null && (
           <>
-            Visit {decision.row_visits} to this state · {decision.visits} decision
-            {decision.visits === 1 ? "" : "s"} learned from in total
-          </>
-        )}
-        {decision.reward != null && (
-          <>
             {" "}
-            · reward for this action {decision.reward > 0 ? "+" : ""}
-            {decision.reward.toFixed(1)}
+            This state has been met {decision.row_visits} time{decision.row_visits === 1 ? "" : "s"}.
           </>
         )}
-        {decision.exploring ? " · exploration on" : ""}
       </div>
+
+      {stateKey && (
+        <div className="mt-3 pt-3 border-t border-border">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[12px] text-ink-2 mr-1">Was {decision.action} the right call?</span>
+            {(
+              [
+                ["correct", "Yes"],
+                ["too_strict", "Too strict"],
+                ["too_lenient", "Too lenient"],
+                ["incident", "It caused an incident"],
+              ] as [RlVerdict, string][]
+            ).map(([verdict, label]) => (
+              <button
+                key={verdict}
+                type="button"
+                disabled={sending}
+                onClick={() => send(verdict)}
+                className="h-7 px-2.5 rounded-pill border border-border-strong bg-surface text-[12px] text-ink-2 hover:text-ink-1 hover:bg-surface-3 transition-colors duration-[140ms] disabled:opacity-50"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {reply && <div className="mt-2 text-[12px] text-ink-2 leading-[1.5]">{reply.message}</div>}
+          {failed && <div className="mt-2 text-[12px] text-[color:var(--dds-danger-ink)]">{failed}</div>}
+          {!reply && !failed && (
+            <div className="mt-1.5 text-[11px] text-ink-4 leading-[1.5]">
+              A verdict is the only thing the agent learns from while the gate runs. It moves this state's
+              values a step; several in the same direction change the decision.
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
