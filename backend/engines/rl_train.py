@@ -567,6 +567,7 @@ def run_arm(kind: str, index: int, base: dict | None = None, seeds: int = 3,
         "incidents": round(sum(r["final"]["incidents_per_100"] for r in runs) / seeds, 2),
         "blocked": round(sum(r["final"]["blocked_per_100"] for r in runs) / seeds, 2),
         "optimal_actions": round(sum(r["final"]["optimal_actions"] for r in runs) / seeds, 4),
+        "value_error": round(sum(r["final"]["value_error"] for r in runs) / seeds, 4),
         "while_training": round(sum(r["while_training"]["reward_per_push"] for r in runs) / seeds, 4),
         # exact, for this arm's own discount factor
         "exact_optimum": runs[0]["references"]["optimal"]["reward_per_push"],

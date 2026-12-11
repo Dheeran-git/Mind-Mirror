@@ -93,7 +93,7 @@ simulator to test the harness; its LLM rows are **not results** and say so.
 |---|---|
 | `scanner` | The risk engine wired into CI: blocks on a secret, a critical finding or a score of 80+; flags any other finding |
 | `rules` | The decision matrix alone (`rl_agent.rule_action`) |
-| `rl` | The RL agent, Q-learning over the rule-matrix prior, from a fresh table |
+| `rl` | The RL agent with no trained policy deployed: the decision matrix plus expert examples |
 | `llm_scan` | Claude alone, given the scanner's findings only (`LLM_SEND_CODE=false`) |
 | `llm_code` | Claude alone, given the findings and the source code (the app's default) |
 | `full_scan` | The whole pipeline (RL + LLM + arbiter + deployment window) with `llm_scan` |

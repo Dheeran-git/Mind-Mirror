@@ -42,8 +42,8 @@ S Dheeran · Sandesh S Patrot · Roshan George · Revanth Vishnu Reddy C B.
 
 **MindMirror is an autonomous decision engine for CI/CD pipelines.**
 
-Every code push triggers a multi-stage analysis. Two agents — a **Q-learning
-agent that starts from a hand-written rule matrix (RL)** and a **contextual LLM
+Every code push triggers a multi-stage analysis. Two agents — a **reinforcement
+learning agent trained in a simulated release gate (RL)** and a **contextual LLM
 agent (Claude, `claude-opus-5-5`) that reads the code** — each produce a
 decision. If they disagree, an **Arbiter** settles it with one stated rule and
 you watch the debate unfold. The deadline then has its say. The result is one
@@ -172,8 +172,8 @@ API.
 
 **No database.** Four small JSON files under `backend/data/`, created on
 first run and ignored by git: `debt.json` (risk debt), `blame_log.json`
-(author history), `history.json` (decision log) and `q_table.json` (what
-the RL agent has learned). The GitHub token is never stored on the server:
+(author history), `history.json` (decision log) and `q_table.json` (the RL
+agent's deployed policy and people's verdicts). The GitHub token is never stored on the server:
 the browser keeps it and sends it with each request.
 
 ---
@@ -186,7 +186,7 @@ the browser keeps it and sends it with each request.
 | **LLM** | Claude (`claude-opus-5-5`) via the `anthropic` Python SDK | Structured JSON output; falls back to simpler request shapes, then to the simulator. |
 | **Scanner** | Pure Python: text rules + the `ast` module | No external scanner to install; runs anywhere Python does. |
 | **Dependency data** | OSV.dev API + a bundled advisory snapshot | Live when online, still correct for common packages offline. |
-| **RL** | Tabular Q-learning, no ML framework | 1,152 states fit in a JSON file; every value can be shown. |
+| **RL** | Tabular TD learning (Q-learning, SARSA, Expected SARSA, Double Q), no ML framework | 1,152 states fit in a JSON file, every value can be shown, and the environment can be solved exactly to check the learner. |
 | **Graphs** | ReactFlow v11 | Risk-flow graph of a file; architecture map of a repository. |
 | **Charts** | Recharts | Security report, RL training curves. |
 | **Frontend** | React 18 + Vite + TypeScript | Fast HMR, typed. |
@@ -213,7 +213,7 @@ the whole thing takes a few milliseconds.
                               │
                 ┌─────────────┴─────────────┐
  5. rl_agent.decide             6. llm_agent.decide
-    Q-learning over the scan       Claude reading the code (or the simulator)
+    trained policy over the scan   Claude reading the code (or the simulator)
                 └─────────────┬─────────────┘
  7. arbiter.arbitrate          the agents' verdict + transcript + rule
  8. deploy_window.evaluate     tight or comfortable; fix preview or canary plan
@@ -267,31 +267,272 @@ the agents flagged.
 
 ## 7. The RL agent — how it works
 
-**File:** `backend/engines/rl_agent.py`
+**Files:** `backend/engines/rl_env.py` (the environment), `rl_train.py` (the
+learners), `rl_agent.py` (the agent that runs in the gate). No ML framework:
+everything is plain Python and every number can be shown.
 
-A tabular Q-learning agent. It starts from a hand-written decision matrix,
-so it is sensible from its first decision, and it updates what it knows
-after every decision. It sees only the scanner's numbers, never the code.
+The RL agent decides from the scanner's numbers alone, never from the code.
+It is trained by temporal-difference learning in a simulated release gate,
+scored against the exact optimum of that simulation, and then deployed to
+the gate, where the only further learning comes from people's verdicts.
+The **RL lab** tab does all of it on screen.
 
-### State and actions
+### 7.1 The problem as a Markov decision process
 
-The scan is discretised into
-`(risk_band, severity, blast_band, secrets, blame_band, branch_type)` —
-4 × 4 × 4 × 2 × 3 × 3 = 1,152 states. Branch type is feature / release or
-hotfix / production. Actions: `PASS`, `SUGGEST_FIX`, `AUTO_FIX`,
-`ALERT_TEAM`, `STAGED_DEPLOY`, `BLOCK_BUILD`.
+**Episode.** One sprint: 10 pushes by the same author.
 
-### Starting point (the prior)
+**State** (what the agent sees, the same six features it reads off a real
+push): `(risk_band, severity, blast_band, secrets, blame_band, branch_type)`,
+4 × 4 × 4 × 2 × 3 × 3 = 1,152 states, of which 423 occur in the simulation.
+Whether the finding is a real problem is hidden from the agent.
 
-Every decision starts from a deterministic prior: the expert example for
-that state if one of the 37 seeded states matches, otherwise the action the
-decision matrix returns for the exact input. Q-table rows are keyed by state
-*and* prior, because the bands are coarser than the matrix's thresholds:
-two inputs in one band can get different calls from the matrix and must not
-share a row. A new row gives the prior a head start (Q = 2.0), so a state
-that has never been seen returns exactly the prior. Nothing is random.
+**Actions**
 
-### Decision matrix
+| Action | Removes a real problem with probability | Friction | Effect on the author |
+|---|---|---|---|
+| `PASS` | 0 | 0 | a real problem shipped unnoticed becomes a habit |
+| `SUGGEST_FIX` | 0.60 feature, 0.45 main, 0.35 hotfix; −0.15 per history band | 0.07 | learns if the fix is applied, habit if it is ignored |
+| `AUTO_FIX` | 0.92 low, 0.85 medium, 0.50 high, 0.15 critical; 0 for a secret | 0.10 | learns nothing: a silent fix builds the habit too |
+| `ALERT_TEAM` | 0.85 | 0.30 × urgency, and 30% of the value is lost to the delay | learns |
+| `STAGED_DEPLOY` | 0, but a canary contains the damage: it lets through 15% of the cost of a low or medium problem, 25% of a high one, 60% of a critical one, plus a rollback | 0.06 × urgency | as `PASS` |
+| `BLOCK_BUILD` | 1 | 0.60 × urgency, and the change is not delivered | learns |
+
+Urgency is 1 on a feature branch, 1.2 on main, 2 on a hotfix or release
+branch: holding an urgent change back costs more.
+
+**Reward** for one push:
+
+```
+reward = value of the change delivered − friction of the action − cost of an incident
+```
+
+A finding is real with probability 0.04 / 0.30 / 0.62 / 0.88 for low /
+medium / high / critical severity (a little more in a higher risk band; a
+leaked secret is always real). A real problem that is not removed becomes
+an incident with probability 0.45 on a feature branch, 0.85 on main and
+0.70 on a hotfix. An incident costs 1 / 3 / 7 / 16 by severity (16 for a
+secret), times 0.6 to 2.0 for the blast radius.
+
+**Transition.** The author's history band then moves one step or stays.
+Being stopped on a real problem (alert or block) lowers it with
+probability 0.7; shipping one unnoticed raises it with probability 0.7; a
+silent automatic fix raises it with probability 0.3. The next push is drawn
+for the new band, and authors with a worse history push riskier code
+(4% critical findings with no history, 25% with a heavy one).
+
+That last step is what makes the problem sequential. An action that costs a
+little more now (alerting the team instead of shipping behind a canary) can
+pay for itself over the following pushes, and only an agent that values
+future reward can find that out. With a discount factor of 0 the problem
+collapses to six independent choices.
+
+Every number above is a stated assumption in `Model` (`rl_env.py`), shown in
+the RL lab. **None is fitted to real incident data.** The learned policy is
+only as good as these assumptions.
+
+### 7.2 The exact solution
+
+The next push depends on the present only through the author's history band,
+so the whole future is carried by three numbers: the expected value of the
+next push for each band. That makes the model small enough to solve exactly:
+
+- `solve(gamma)`: policy iteration, giving the optimal action values
+  Q*(s, a) for a discount factor;
+- `evaluate(policy)`: the exact expected reward, incidents and blocks per
+  push of any policy over a sprint, with no sampling;
+- `best_possible()`: backward induction over the ten pushes, the most any
+  policy can earn.
+
+The learners below never see the model. These functions exist to score
+them: a learning curve here has no evaluation noise, and it has a true
+optimum to be compared with.
+
+| Policy | Reward per push | Incidents /100 | Blocked /100 | Safe blocked /100 |
+| --- | ---: | ---: | ---: | ---: |
+| Always pass | -2.781 | 26.2 | 0.0 | 0.0 |
+| Always block | -0.744 | 0.0 | 100.0 | 72.0 |
+| Random action | -0.872 | 11.8 | 16.7 | 10.6 |
+| Decision matrix alone | 0.478 | 4.1 | 15.7 | 2.6 |
+| Hand-written rules (matrix + expert examples) | 0.460 | 3.9 | 17.3 | 3.6 |
+| Exact optimum, discount 0 | 0.546 | 4.7 | 10.1 | 0.6 |
+| Exact optimum, discount 0.9 | 0.581 | 2.7 | 8.5 | 0.5 |
+| Best possible over one sprint | 0.582 |  |  |  |
+
+The hand-written rules are the decision matrix of §7.6 plus 37 expert
+examples. Looking ahead is worth 0.035 per push (0.546 → 0.581) and cuts
+incidents from 4.7 to 2.7 per 100 pushes.
+
+### 7.3 The learners
+
+`rl_train.train()` implements four tabular temporal-difference control
+algorithms. Each sees only a state, its own action, the reward and the next
+state, and updates one table entry:
+
+```
+Q(s, a) ← Q(s, a) + step × (target − Q(s, a))
+
+Q-learning          target = r + γ · max_a' Q(s', a')              off-policy
+SARSA               target = r + γ · Q(s', a')      a' really taken, on-policy
+Expected SARSA      target = r + γ · Σ_a' π(a'|s') Q(s', a')       on-policy, lower variance
+Double Q-learning   two tables: one picks a', the other values it
+```
+
+- **Exploration** is ε-greedy. ε falls linearly from 1.0 to 0.05 over the
+  first 80% of training.
+- **Step size** is `α / n^ω` with α = 0.5, ω = 0.6, where n counts the
+  updates of that state-action pair. Rewards are very noisy (most pushes
+  are uneventful, a few are expensive incidents); a constant step never
+  settles.
+- **Starting point.** By default every value starts at the level the rules
+  earn (measured by playing the rules for 200 sprints, model-free), with a
+  head start for the rules' own action, so learning begins as the rules.
+  It can also start from zero, or from optimistic values.
+- **Evidence.** A risky action looks excellent until its first incident, so
+  a value built on three samples is not evidence. The policy read off the
+  table only considers actions with at least 10 samples in that state, and
+  keeps the rules' action until that action has 10 samples itself.
+- **The end of a sprint is not the end of the world.** The simulation stops
+  after ten pushes, but the author's next push still happens, so the last
+  update of an episode bootstraps from the next state like every other.
+
+### 7.4 Results
+
+One training run with the default settings (Q-learning, discount 0.9,
+seed 7), scored exactly:
+
+- Q-learning, 60,000 sprints, 847 ms: 0.563 per push (96.8% of the exact optimum), 2.5 incidents and 11.9 blocks per 100 pushes, 93% of decisions matching the optimum, value error 0.09.
+- Q-learning, 200,000 sprints, 2697 ms: 0.568 per push (97.8% of the exact optimum), 2.5 incidents and 11.6 blocks per 100 pushes, 91% of decisions matching the optimum, value error 0.05.
+
+The hand-written rules earn 0.460 and the exact optimum is 0.581, so
+60,000 simulated sprints (under one second) close 84% of the gap between
+the rules and the best possible. The learned policy blocks fewer safe
+changes than the rules (1.4 against 3.6 per 100 pushes) and loses less to
+incidents (0.107 against 0.154 per push). Its values are within 0.09 of the
+exact ones on average.
+
+While it trains and explores, the same agent earns about 0 per push with 6
+incidents per 100. Learning by trial and error is expensive, which is why
+it happens in a simulator and not on the live gate.
+
+Each experiment varies one setting and trains every variant with three
+seeds (30,000 sprints each), so a difference can be told from luck.
+"Value error" is the mean gap between the learned and the exact value of
+the chosen action. `npm run rl-report` regenerates all of these tables.
+
+**Discount factor: does looking ahead pay?**
+
+| Discount factor | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (only this push) | 0.510 | 0.507 to 0.513 | 5.6 | 87% | 0.05 | 0.546 | -0.07 |
+| 0.5 | 0.536 | 0.534 to 0.537 | 3.9 | 86% | 0.06 | 0.577 | -0.05 |
+| 0.8 | 0.546 | 0.544 to 0.549 | 3.0 | 81% | 0.07 | 0.581 | -0.04 |
+| 0.9 | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+| 0.95 | 0.551 | 0.549 to 0.553 | 2.7 | 79% | 0.97 | 0.581 | -0.03 |
+| 0.99 | 0.545 | 0.543 to 0.546 | 2.7 | 71% | 14.93 | 0.581 | -0.03 |
+
+With a discount factor of 0 the agent ships serious findings behind a
+canary because that is cheapest now. Valuing the future makes it hold them
+for the team, and incidents halve. Close to 1 the values get large and
+take longer to learn.
+
+**Algorithm**
+
+| Algorithm | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q-learning | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+| SARSA | 0.511 | 0.506 to 0.520 | 2.9 | 51% | 2.75 | 0.581 | -0.06 |
+| Expected SARSA | 0.536 | 0.534 to 0.538 | 2.5 | 69% | 2.64 | 0.581 | -0.03 |
+| Double Q-learning | 0.538 | 0.528 to 0.547 | 2.8 | 66% | 2.36 | 0.581 | -0.04 |
+
+Q-learning learns the value of the best policy while it explores. SARSA
+and Expected SARSA learn the value of the policy they follow, random moves
+included, which shows in their value error and holds them back while
+exploration is high.
+
+**Starting point**
+
+| Starting point | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| From the rules | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+| From nothing | 0.547 | 0.544 to 0.550 | 2.8 | 72% | 0.88 | 0.581 | -0.03 |
+| Optimistic | 0.477 | 0.465 to 0.501 | 4.5 | 53% | 1.42 | 0.581 | -0.08 |
+
+**Step size**
+
+| Step size | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| constant 0.1 | 0.482 | 0.473 to 0.496 | 3.7 | 48% | 0.58 | 0.581 | -0.06 |
+| constant 0.02 | 0.535 | 0.522 to 0.544 | 3.4 | 76% | 0.42 | 0.581 | -0.03 |
+| 0.5 / n^0.6 | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+| 1 / n (average) | 0.560 | 0.554 to 0.564 | 3.0 | 86% | 0.49 | 0.581 | -0.03 |
+
+The plain average earns as much as the default, but its values stay far
+from the exact ones: it never forgets its early, wrong targets.
+
+**Exploration**
+
+| Exploration | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| epsilon 0.02 always | 0.502 | 0.499 to 0.506 | 3.3 | 75% | 0.61 | 0.581 | 0.45 |
+| epsilon 0.3 always | 0.555 | 0.550 to 0.560 | 2.9 | 86% | 0.20 | 0.581 | 0.15 |
+| 1.0 falling to 0.05 | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+
+Exploring costs reward while learning and buys a better policy afterwards.
+
+**Evidence before acting**
+
+| Evidence before acting | Reward per push (mean) | Lowest to highest seed | Incidents /100 | Decisions matching optimum | Value error | Exact optimum | Earned while training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (plain greedy) | 0.558 | 0.554 to 0.563 | 2.6 | 87% | 0.10 | 0.581 | -0.03 |
+| 10 | 0.556 | 0.553 to 0.561 | 2.7 | 87% | 0.10 | 0.581 | -0.03 |
+| 30 | 0.546 | 0.545 to 0.547 | 2.8 | 85% | 0.12 | 0.581 | -0.03 |
+| 100 | 0.500 | 0.494 to 0.506 | 3.2 | 76% | 0.17 | 0.581 | -0.03 |
+
+### 7.5 The agent in the gate
+
+`rl_agent.decide()` returns an action for a real push in about a
+millisecond. Three layers decide, in this order:
+
+1. **The rules.** With no trained policy deployed, and in every state the
+   training did not cover with enough samples, the agent returns the expert
+   example for that state if there is one, otherwise the decision matrix's
+   answer for the exact input. An untrained agent is exactly the rules.
+2. **The trained policy.** *Deploy to the gate* in the RL lab
+   (`POST /api/rl/deploy`) installs a trained table. In a state it covers,
+   the action with the highest learned value wins. Actions with fewer than
+   10 training samples are not trusted: they are scored below every action
+   that has them.
+3. **Verdicts from people.** Under each RL decision are four buttons:
+   *yes*, *too strict*, *too lenient*, *it caused an incident*
+   (`POST /api/rl/feedback`). A verdict moves preferences that are added to
+   the values: "too strict" lowers the action taken and every stricter one
+   by 0.4, "too lenient" lowers the action taken and every more lenient
+   one, an incident counts double, and "yes" raises the action taken. One
+   click rarely flips a decision with a clear lead; several in the same
+   direction do. **This is the only learning that happens while the gate
+   runs. There is no automatic reward.**
+
+Two safety rules are applied after all of that and cannot be learned away:
+an exposed secret → `BLOCK_BUILD`, and `ALERT_TEAM` with more than 75% of
+sessions exposed → `BLOCK_BUILD`.
+
+Each decision shows what it rests on: the state in words, which layer
+decided, the value of every action, how many training samples each has,
+what the rules would have said, and any verdicts. Confidence comes from how
+far the chosen action is ahead of the next best, and is capped at 80% when
+only the rules decided.
+
+The deployed table, the verdicts and the count of states met are saved to
+`backend/data/q_table.json`. *Reset demo state* and
+`POST /api/rl/reset` delete it, which brings the rules back.
+
+With the default trained policy deployed, the RL agent's answers on the
+five demo scenarios are the same as the rules' answers. It differs
+elsewhere: most medium-severity findings on a feature branch get `AUTO_FIX`
+where the rules suggest a fix, and a critical finding on a feature branch
+with a small blast radius gets `ALERT_TEAM` where the rules block.
+
+### 7.6 The decision matrix
 
 Effective score = `risk_score + blame.weight` (capped at 100).
 
@@ -312,58 +553,14 @@ otherwise `PASS`. Then: secrets → `BLOCK_BUILD`; `ALERT_TEAM` with
 `user_impact_pct > 75` → `BLOCK_BUILD`; effective score ≥ 85 with
 `SUGGEST_FIX` → `BLOCK_BUILD`.
 
-### Learning
+### 7.7 What this does and does not show
 
-Each decision runs one update, `Q(s,a) ← Q(s,a) + α(r − Q(s,a))` with
-α = 0.15, toward a reward `r` for the action taken.
-
-**The reward is hand-written, not observed.** It scores how well the action
-fits the risk: positive for a fitting response, negative for under- or
-over-reacting. It depends on context: the same finding costs more to get
-wrong when more is exposed (a production or release branch, or more than
-75% of sessions in the blast radius), so there the firmer responses earn
-more and passing the change costs more. It stands in for real outcome
-feedback (incidents, reverts, review verdicts), which a deployed system
-would use instead. What the agent learns is only as good as this signal.
-
-Action selection is greedy with a fixed tie-break (the prior first, then
-the action nearest it in caution, the more cautious first), so the same
-table always gives the same decision. With `RL_EXPLORE=true` the agent also
-updates its estimate of one action it did not take; the action it returns
-is still never random.
-
-Two overrides are never learned away: an exposed secret → `BLOCK_BUILD`,
-and `ALERT_TEAM` with more than 75% of sessions exposed → `BLOCK_BUILD`.
-
-The table is saved to `backend/data/q_table.json` with a visit count per
-row.
-
-### What the agent shows
-
-Each decision returns, besides the action: the state and its features in
-words, the prior and where it came from (expert example or decision
-matrix), the Q-value of every action in that state, the reward it just
-received, how often this state has been visited, and whether what it
-learned now differs from the prior. The Playground's *What the RL agent has
-learned* card lists the table row by row (`GET /api/rl/table`).
-
-### The training run
-
-`POST /api/rl/train` (the *Watch the RL agent learn* card) runs Q-learning
-on synthetic pushes in a sandbox; the live agent's table is not touched.
-Three agents see the same pushes:
-
-- **priors only** — the decision matrix and expert examples, no learning;
-- **priors + Q-learning** — what the product runs;
-- **Q-learning from scratch** — no priors, starting from zero.
-
-With the defaults (20,000 pushes, seed 7, exploration 0.5) the share of
-decisions that the reward function rates best is 83% for the fixed priors,
-rises from 85% to 91% for priors plus learning, and from 51% to 89% for
-learning from scratch; 20 states end with a learned action different from
-their prior, all of them more cautious. "Best" is measured against the
-agent's own reward function, so this shows that the learning works, not
-that the reward is right.
+It shows that the learning works: from experience alone, the agent finds a
+policy within about 3% of the provable optimum of its environment, and the
+effect of every design choice can be measured. It does not show that the
+environment is right. The simulation's probabilities and costs are
+assumptions; a team using this would replace them with its own incident
+data, and the verdict buttons are the first step in collecting it.
 
 ---
 
@@ -963,13 +1160,32 @@ from one shared store (`lib/analyzerStore.tsx`).
   deadline; nine built-in examples; open a file from disk.
 - The full result: decision banner (the final action, who decided it and
   why), SARIF triage when applicable, risk-flow graph with layer toggles,
-  findings, both agents side by side (the RL agent with its Q-values, the
-  LLM with the model that answered), the debate, risk debt, the author's
-  history, blast radius, deployment window, rollback plan.
-- *What the RL agent has learned*: the Q-table, row by row.
+  findings, both agents side by side (the RL agent with the value of every
+  action and four verdict buttons, the LLM with the model that answered),
+  the debate, risk debt, the author's history, blast radius, deployment
+  window, rollback plan.
+- *The RL agent on this gate*: which policy is live, the states it has met
+  and what it chooses in each.
 - The decision log of this session.
-- *Watch the RL agent learn*: the training run and its chart (§7).
 - *Reset demo state*.
+
+**RL lab** (`#rl`) — no sign-in. Everything in §7, on screen:
+
+- *The problem*: the state, the actions, the reward, how the author's
+  history moves, what fixed policies earn, and every number the simulation
+  assumes.
+- *Train an agent*: algorithm, starting point, number of sprints, discount
+  factor (and, under *More settings*, step size, exploration, evidence,
+  seed). The result: reward per push against the rules and the exact
+  optimum, the learning curve, four diagnostics (exploration rate, size of
+  the updates, decisions matching the optimum, distance from the exact
+  values), and a rules / learned / optimum table.
+- *Deploy to the gate* and *Back to the rules*.
+- *What it learned*: how often each action is used, the policy as a map
+  (severity by blast radius, per branch and author history) for the
+  learned policy, the rules and the exact optimum, and the commonest
+  states where it departs from the rules with what the switch is worth.
+- *Experiments*: six sweeps, filled in arm by arm as the results arrive.
 
 ### Your repository
 
@@ -1072,9 +1288,14 @@ built frontend itself.
 | `GET` | `/api/scenarios` | The five demo scenarios |
 | `POST` | `/api/analyze` | The full pipeline on one piece of code |
 | `POST` | `/api/analyze/sarif` | The same pipeline on another scanner's SARIF report |
-| `GET` | `/api/rl/table` | The RL agent's Q-table |
-| `POST` | `/api/rl/reset` | Forget what the RL agent has learned |
-| `POST` | `/api/rl/train` | The sandboxed training run and its curves |
+| `GET` | `/api/rl/table` | The live RL agent: its policy and the states it has met |
+| `POST` | `/api/rl/reset` | Back to the rules: no trained policy, no verdicts |
+| `GET` | `/api/rl/env` | The simulated gate, its exact reference values, the training settings |
+| `POST` | `/api/rl/train` | Train an agent in the simulation; returns the learning curve and the policy |
+| `POST` | `/api/rl/deploy` | Make a finished training run the live agent's policy |
+| `POST` | `/api/rl/undeploy` | Back to the rules, keeping verdicts |
+| `POST` | `/api/rl/feedback` | A person's verdict on an RL decision |
+| `POST` | `/api/rl/experiment` | Vary one training setting over several seeds |
 | `GET` | `/api/debt` · `POST` `/api/debt/reset` | Risk debt |
 | `GET` | `/api/blame` | Author history |
 | `GET` | `/api/history` · `POST` `/api/history/clear` | Decision log |
@@ -1153,7 +1374,9 @@ mindmirror/
 │   │   ├── ast_parser.py           # risk-flow graph of one file
 │   │   ├── blast_radius.py         # service map and impact
 │   │   ├── branches.py             # production / release / feature branch names
-│   │   ├── rl_agent.py             # Q-learning agent, table, training run
+│   │   ├── rl_env.py               # the release gate as an MDP; its exact solution
+│   │   ├── rl_train.py             # Q-learning, SARSA, Expected SARSA, Double Q; experiments
+│   │   ├── rl_agent.py             # the agent in the gate: rules, deployed policy, verdicts
 │   │   ├── llm_agent.py            # Claude agent, request shapes, simulator
 │   │   ├── arbiter.py              # settles a disagreement
 │   │   ├── deploy_window.py        # tight vs comfortable
@@ -1167,7 +1390,7 @@ mindmirror/
 │   ├── data/
 │   │   ├── scenarios.json          # the five demo scenarios (tracked)
 │   │   └── *.json                  # runtime state, created on first run (ignored)
-│   └── tests/                      # 479 tests
+│   └── tests/                      # 542 tests
 │
 ├── eval/                           # evaluation kit: dataset, runner, labelling page, results
 │
@@ -1240,7 +1463,7 @@ npm run start         # everything on http://localhost:8000
 ### Tests
 
 ```
-npm test              # 479 backend tests; no key or network needed
+npm test              # 542 backend tests; no key or network needed
 npm run typecheck     # TypeScript
 npm run test:scenarios   # the five scenarios against the running backend
 npm run reset-demo    # first-run state: empty log, debt 28, seeded authors, untrained RL
@@ -1314,8 +1537,10 @@ what is a plan rather than an action, and what has not been tested.
 - **Code quality** is measured from the files. Complexity is exact for
   Python and an estimate for other languages, and the page says which.
   Test coverage is not shown: it needs the project's tests to be run.
-- **The RL agent** is real tabular Q-learning: it updates on every
-  decision, its table is on screen, and the training run can be repeated.
+- **The RL agent** is trained by real temporal-difference learning and
+  checked against the exact optimum, but in a simulated gate whose
+  probabilities and costs are assumptions, not incident data (§7.7). Until
+  a trained policy is deployed it returns the hand-written rules.
 - **The LLM agent** makes a real Claude request with the code in the
   prompt when a key is set. Every answer names the model that gave it, or
   says the simulator answered and why.
