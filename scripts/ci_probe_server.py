@@ -75,8 +75,42 @@ def main() -> int:
         pass
     say(status == 200 and len(scenarios) == 5, f"GET /api/scenarios lists {len(scenarios)} scenarios")
 
-    status, data = post("/api/rl/train", {"episodes": 2000})
-    say(status == 200 and bool(data.get("curve")), f"POST /api/rl/train returns a learning curve (HTTP {status})")
+    # The RL lab, end to end against the running server: train in the simulated
+    # gate, deploy the result to the live agent, give a verdict, go back.
+    status, env = 0, {}
+    try:
+        status, _, raw = get("/api/rl/env")
+        env = json.loads(raw)
+    except (OSError, ValueError):
+        pass
+    refs = env.get("references") or {}
+    rules = (refs.get("rules") or {}).get("reward_per_push")
+    best = (refs.get("optimal") or {}).get("reward_per_push")
+    say(status == 200 and env.get("states") == 1152 and rules is not None and best is not None and best > rules,
+        f"GET /api/rl/env describes the environment (rules {rules}, exact optimum {best} per push)")
+
+    status, run = post("/api/rl/train", {"episodes": 30000})
+    final = (run.get("final") or {}).get("reward_per_push")
+    learned = status == 200 and len(run.get("curve") or []) > 10 and final is not None and rules is not None
+    say(learned and final > rules + 0.05,
+        f"POST /api/rl/train: Q-learning ends at {final} per push after 30,000 sprints, "
+        f"in {run.get('took_ms')} ms (HTTP {status})")
+
+    status, out = post("/api/rl/deploy", {"run_id": run.get("run_id")})
+    deployed = (out.get("policy") or {}).get("source") == "trained"
+    say(status == 200 and deployed, f"POST /api/rl/deploy makes it the live policy (HTTP {status})")
+    status, sample = post("/api/analyze", {"code": "import os\nos.system('ls ' + input())\n",
+                                           "author": "ci-probe", "branch": "feature/ci-probe"})
+    rl = sample.get("rl") or {}
+    say(status == 200 and (rl.get("policy") or {}).get("source") in ("trained", "prior") and bool(rl.get("action")),
+        f"the gate's RL agent answers {rl.get('action')} from its {(rl.get('policy') or {}).get('source')} policy")
+    status, verdict = post("/api/rl/feedback", {"state": (rl.get("state") or {}).get("key"),
+                                                "action": rl.get("action"), "verdict": "correct",
+                                                "prior": (rl.get("prior") or {}).get("action")})
+    say(status == 200 and "message" in verdict, f"POST /api/rl/feedback records a verdict (HTTP {status})")
+    status, back = post("/api/rl/reset", {})
+    say(status == 200 and (back.get("policy") or {}).get("source") == "prior",
+        f"POST /api/rl/reset returns the agent to the rules (HTTP {status})")
 
     for path in ("/..%2f..%2f.env.example", "/%2e%2e/%2e%2e/backend/config.py", "/assets/..%2f..%2f..%2fbackend/config.py"):
         status, ctype, body = get(path)

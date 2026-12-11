@@ -29,6 +29,8 @@ from .engines import (
     llm_agent,
     risk_engine,
     rl_agent,
+    rl_env,
+    rl_train,
     rollback,
     sarif_ingest,
 )
@@ -230,7 +232,7 @@ def health() -> dict:
         "llm_reads_code": config.LLM_ENABLED and config.LLM_SEND_CODE,
         "scenario_llm": config.SCENARIO_LLM,
         "github_enabled": config.GITHUB_ENABLED,
-        "rl_exploring": config.RL_EXPLORE,
+        "rl_policy": rl_agent.policy_info()["source"],
         "time": utcnow().isoformat() + "Z",
     }
 
@@ -260,7 +262,7 @@ def reset_debt(body: dict = Body(default={})) -> dict:
 def reset_demo() -> dict:
     """Put every piece of runtime state back to its first-run value: empty
     decision history, risk debt at its starting score, the demo author
-    history, and an RL agent that has learned nothing yet."""
+    history, and an RL agent with no trained policy and no verdicts."""
     _save_history([])
     blame_intel.seed(config.BLAME_PATH)
     debt = debt_tracker.reset(config.DEBT_PATH, to=DEBT_START)
@@ -275,31 +277,107 @@ def reset_demo() -> dict:
 
 @app.get("/api/rl/table")
 def rl_table(limit: int = 60) -> dict:
-    """What the RL agent has learned so far, row by row."""
+    """What the live RL agent holds: the states it has met, and its policy."""
     return rl_agent.snapshot(limit=max(0, min(500, limit)))
 
 
 @app.post("/api/rl/reset")
 def rl_reset() -> dict:
+    """Back to the hand-written rules: no trained policy, no verdicts."""
     rl_agent.forget()
     return rl_agent.snapshot(limit=0)
 
 
-@app.post("/api/rl/train")
-def rl_train(body: dict = Body(default={})) -> dict:
-    """Run Q-learning on synthetic pushes and return the learning curves.
-    A sandbox: the live agent's table is not read or changed."""
-    def number(key: str, default: float, cast=float) -> float:
-        try:
-            return cast(body.get(key, default))
-        except (TypeError, ValueError):
-            return default
+@app.get("/api/rl/env")
+def rl_environment() -> dict:
+    """The simulated release gate the agent is trained in, its exact
+    reference values, and the settings a training run accepts."""
+    return {
+        **rl_env.describe(),
+        "references": _rl_references(),
+        "defaults": rl_train.DEFAULTS,
+        "limits": {k: list(v) for k, v in rl_train.LIMITS.items()},
+        "algorithms": rl_train.ALGORITHMS,
+        "inits": rl_train.INITS,
+        "sweeps": rl_train.describe_sweeps(),
+        "policy": rl_agent.policy_info(),
+    }
 
-    return rl_agent.simulate_training(
-        episodes=int(number("episodes", 20000, int)),
-        seed=int(number("seed", 7, int)),
-        explore_rate=number("explore_rate", 0.5),
-    )
+
+_RL_REFERENCES: dict | None = None
+
+
+def _rl_references() -> dict:
+    global _RL_REFERENCES
+    if _RL_REFERENCES is None:
+        _RL_REFERENCES = rl_train.references(gamma=rl_train.DEFAULTS["gamma"])
+    return _RL_REFERENCES
+
+
+@app.post("/api/rl/train")
+def rl_train_run(body: dict = Body(default={})) -> dict:
+    """Train an agent in the simulated gate and return its learning curve.
+    A sandbox: the live agent changes only when the run is deployed."""
+    run = rl_train.train(body, detail=body.get("detail", True) is not False)
+    rl_train.remember(run)
+    return run.report
+
+
+@app.post("/api/rl/deploy")
+def rl_deploy(body: dict = Body(default={})) -> dict:
+    """Make a finished training run the live agent's policy."""
+    run = rl_train.recall(str(body.get("run_id", "")))
+    if run is None:
+        raise HTTPException(
+            status_code=409,
+            detail="That training run is no longer in memory (the server restarted, or it is too old). "
+                   "Train again, then deploy.",
+        )
+    return {"policy": rl_train.deploy(run), "table": rl_agent.snapshot(limit=0)}
+
+
+@app.post("/api/rl/undeploy")
+def rl_undeploy() -> dict:
+    """Go back to the hand-written rules; verdicts from people are kept."""
+    return {"policy": rl_agent.undeploy(), "table": rl_agent.snapshot(limit=0)}
+
+
+@app.post("/api/rl/feedback")
+def rl_feedback(body: dict = Body(default={})) -> dict:
+    """A person's verdict on a decision the RL agent made."""
+    try:
+        return rl_agent.feedback(
+            str(body.get("state", "")), str(body.get("action", "")),
+            str(body.get("verdict", "")), prior=str(body.get("prior") or "") or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Cannot record that verdict: {exc}.") from exc
+
+
+@app.post("/api/rl/experiment")
+def rl_experiment(body: dict = Body(default={})) -> dict:
+    """Vary one training setting and compare. With "arm" only that one value
+    is trained, so a page can fill a chart in as the results arrive."""
+    kind = str(body.get("kind", "gamma"))
+    if kind not in rl_train.SWEEPS:
+        raise HTTPException(status_code=422, detail=f"Unknown experiment '{kind}'.")
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    # An experiment trains many agents: keep each one short.
+    params = {**params, "episodes": min(_as_int(params.get("episodes"), 30000), 60000)}
+    seeds = max(1, min(3, _as_int(body.get("seeds"), 3)))
+    if body.get("arm") is None:
+        return rl_train.experiment(kind, params, seeds)
+    arm = _as_int(body.get("arm"), -1)
+    if not 0 <= arm < len(rl_train.SWEEPS[kind]["arms"]):
+        raise HTTPException(status_code=422, detail="That experiment has no such arm.")
+    return rl_train.run_arm(kind, arm, params, seeds)
+
+
+def _as_int(value: object, default: int) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 @app.get("/api/blame")

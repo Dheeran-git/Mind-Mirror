@@ -181,19 +181,19 @@ def test_rl_decision_can_be_inspected():
     assert r["state"]["key"].count(",") == 5
     assert set(r["state"]["features"]) == {"risk", "severity", "blast", "secrets", "blame", "branch"}
     assert r["prior"]["action"] in rl_agent.ACTIONS and r["prior"]["source"] in {"seed", "rule"}
+    assert r["policy"]["source"] == "prior" and r["model"] == "rl/rules-prior@v3"
     assert r["row_visits"] == 1 and r["visits"] == 1
 
 
-def test_repeated_visits_move_the_value_toward_the_reward():
+def test_repeated_visits_are_counted_and_change_nothing_by_themselves():
     risk = {"risk_score": 64, "severity": "high", "exposed_secrets": False}
     blast, blame = {"user_impact_pct": 40}, {"weight": 0}
     first = rl_agent.decide(risk, blast, blame, branch="feature/x")
     second = rl_agent.decide(risk, blast, blame, branch="feature/x")
     assert (first["row_visits"], second["row_visits"]) == (1, 2)
-    a = second["action"]
-    assert a == first["action"]
-    assert abs(second["q_values"][a] - second["reward"]) < abs(first["q_values"][a] - first["reward"])
-    # an author with history lands in a different state, so a different row
+    assert second["action"] == first["action"]
+    assert second["q_values"] == first["q_values"]         # no automatic reward, so no drift
+    # an author with history lands in a different state
     third = rl_agent.decide(risk, blast, {"weight": 12}, branch="feature/x")
     assert third["row_visits"] == 1 and third["state"]["key"] != first["state"]["key"]
 
@@ -220,55 +220,109 @@ def test_row_visits_survive_a_restart():
     assert _post(client, SQLI, author="dev10")["rl"]["row_visits"] == 11
 
 
-# ---------------------------------------------------------- training run
+# ------------------------------------------- training, deploying, verdicts
 
-def test_training_run_learns_and_leaves_the_live_agent_alone():
+def test_the_rl_environment_is_described():
+    env = TestClient(app).get("/api/rl/env").json()
+    assert env["states"] == 1152 and env["actions"] == rl_agent.ACTIONS and env["horizon"] == 10
+    assert [f["name"] for f in env["features"]] == [
+        "Risk score", "Severity", "Blast radius", "Secret", "Author history", "Branch"]
+    assert env["defaults"]["algorithm"] == "q_learning" and "double_q" in env["algorithms"]
+    assert env["limits"]["gamma"] == [0.0, 0.99]
+    assert {s["kind"] for s in env["sweeps"]} >= {"gamma", "algorithm", "init"}
+    ref = env["references"]
+    assert ref["ceiling"] >= ref["optimal"]["reward_per_push"] > ref["rules"]["reward_per_push"]
+    assert env["policy"]["source"] == "prior"
+    assert env["model"]["incident_by_severity"] == [1.0, 3.0, 7.0, 16.0]
+
+
+def test_training_is_a_sandbox_until_it_is_deployed():
     client = TestClient(app)
-    _post(client, SQLI)
+    first = _post(client, SQLI, author="dev_a")["rl"]       # a new author each time: same state
     before = client.get("/api/rl/table").json()
-    out = client.post("/api/rl/train", json={"episodes": 20000, "seed": 3}).json()
-    assert client.get("/api/rl/table").json() == before          # a sandbox
+    out = client.post("/api/rl/train", json={"episodes": 12000, "seed": 3}).json()
+    assert client.get("/api/rl/table").json() == before          # nothing live has changed
+    assert client.get("/api/health").json()["rl_policy"] == "prior"
 
-    assert out["episodes"] == 20000 and len(out["curve"]) == 40
-    assert [c["episode"] for c in out["curve"]] == sorted(c["episode"] for c in out["curve"])
-    # the agent with priors is right from the first decision and gets better
-    assert out["learning"]["start"] >= 0.75
-    assert out["learning"]["end"] >= out["baseline"]["optimal_rate"]
-    # the one without priors starts far behind and closes most of the gap
-    assert out["scratch"]["start"] < out["learning"]["start"] - 0.15
-    assert out["scratch"]["end"] > out["scratch"]["start"] + 0.2
-    # everything it changed pays better under the reward function
-    assert out["rows_changed"] >= 1
-    assert all(c["learned_reward"] > c["prior_reward"] for c in out["changes"])
-    assert all(c["prior"] != c["learned"] for c in out["changes"])
+    assert out["episodes"] == 12000 and len(out["curve"]) == 41
+    assert out["final"]["reward_per_push"] > out["references"]["rules"]["reward_per_push"]
+    assert out["final"]["reward_per_push"] <= out["references"]["ceiling"]
+    assert out["policy"]["rows"] and out["changes"] and out["run_id"]
 
+    deployed = client.post("/api/rl/deploy", json={"run_id": out["run_id"]}).json()
+    assert deployed["policy"]["source"] == "trained" and deployed["policy"]["episodes"] == 12000
+    assert deployed["table"]["policy"]["run_id"] == out["run_id"]
+    assert client.get("/api/health").json()["rl_policy"] == "trained"
+    assert client.get("/api/rl/env").json()["policy"]["source"] == "trained"
 
-def test_training_run_is_reproducible_and_bounded():
-    a = rl_agent.simulate_training(2000, seed=11)
-    b = rl_agent.simulate_training(2000, seed=11)
-    a.pop("took_ms"), b.pop("took_ms")
-    assert a == b
-    assert rl_agent.simulate_training(1, seed=1)["episodes"] == 100        # floor
-    assert rl_agent.simulate_training(2000, seed=11, explore_rate=7)["explore_rate"] == 1.0
-    # without exploration nothing but the action taken is ever learned about,
-    # so the agent can only leave a prior that earns a negative reward
-    frozen = rl_agent.simulate_training(4000, seed=5, explore_rate=0.0)
-    assert all(c["prior_reward"] < 0 for c in frozen["changes"])
+    # the same push is now judged by the learned table (or by the rules where it has no evidence)
+    again = _post(client, SQLI, author="dev_b")["rl"]
+    assert again["state"]["key"] == first["state"]["key"]
+    assert again["policy"]["source"] in {"trained", "prior"}
+    if again["policy"]["source"] == "trained":
+        assert again["model"] == "rl/q_learning@v3" and again["samples"]
+
+    assert client.post("/api/rl/undeploy").json()["policy"]["source"] == "prior"
+    assert _post(client, SQLI, author="dev_c")["rl"]["action"] == first["action"]
 
 
-def test_reward_weighs_context():
-    risk = {"risk_score": 45, "severity": "medium", "exposed_secrets": False}
-    calm, wide = {"user_impact_pct": 10}, {"user_impact_pct": 90}
-    r = rl_agent._reward
-    # the same medium finding: a suggestion is enough on a feature branch...
-    assert r("SUGGEST_FIX", risk, calm, "feature/x") == r("ALERT_TEAM", risk, calm, "feature/x")
-    # ...but on main, or with most sessions exposed, alerting the team pays more
-    assert r("ALERT_TEAM", risk, calm, "main") > r("SUGGEST_FIX", risk, calm, "main")
-    assert r("ALERT_TEAM", risk, wide, "feature/x") > r("SUGGEST_FIX", risk, wide, "feature/x")
-    assert r("PASS", risk, calm, "main") < r("PASS", risk, calm, "feature/x") < 0
-    # secrets: nothing but a block is acceptable anywhere
-    leaked = {"risk_score": 100, "severity": "critical", "exposed_secrets": True}
-    assert r("BLOCK_BUILD", leaked, calm) == 1.0 and r("ALERT_TEAM", leaked, calm) == -1.0
+def test_training_request_is_cleaned_and_can_skip_the_detail():
+    client = TestClient(app)
+    out = client.post("/api/rl/train", json={
+        "episodes": "lots", "algorithm": "nope", "gamma": 12, "detail": False, "seed": 1,
+    }).json()
+    assert out["params"]["algorithm"] == "q_learning" and out["params"]["gamma"] == 0.99
+    assert out["params"]["episodes"] == 60000 and "policy" not in out
+    assert client.post("/api/rl/train", json={"episodes": 200}).status_code == 200
+    assert client.post("/api/rl/train").json()["episodes"] == 60000      # an empty body trains with the defaults
+
+
+def test_deploying_an_unknown_run_is_refused():
+    client = TestClient(app)
+    r = client.post("/api/rl/deploy", json={"run_id": "does-not-exist"})
+    assert r.status_code == 409 and "Train again" in r.json()["detail"]
+    assert client.post("/api/rl/deploy").status_code == 409
+    assert client.get("/api/health").json()["rl_policy"] == "prior"
+
+
+def test_a_verdict_changes_the_next_decision():
+    client = TestClient(app)
+    rl = _post(client, SQLI, author="dev_a")["rl"]
+    body = {"state": rl["state"]["key"], "action": rl["action"], "prior": rl["prior"]["action"],
+            "verdict": "too_strict"}
+    replies = [client.post("/api/rl/feedback", json=body).json() for _ in range(3)]
+    assert all(r["applied"] for r in replies)
+    assert [r["changed"] for r in replies] == [False, False, True]
+    after = _post(client, SQLI, author="dev_b")["rl"]
+    assert after["action"] == replies[-1]["after"] != rl["action"]
+    assert after["verdicts"] == 3 and after["learned_override"]
+    table = client.get("/api/rl/table").json()
+    assert table["feedback"] == 3 and table["rows"][0]["verdicts"] == 3 and table["rows_changed"] == 1
+
+    assert client.post("/api/rl/feedback", json={**body, "verdict": "shrug"}).status_code == 422
+    assert client.post("/api/rl/feedback", json={**body, "state": "1,2"}).status_code == 422
+    assert client.post("/api/rl/feedback", json={}).status_code == 422
+    # forgetting everything brings the rules back
+    client.post("/api/rl/reset")
+    assert _post(client, SQLI, author="dev_c")["rl"]["action"] == rl["action"]
+
+
+def test_experiments_run_one_arm_or_all():
+    client = TestClient(app)
+    arm = client.post("/api/rl/experiment", json={
+        "kind": "gamma", "arm": 0, "seeds": 1, "params": {"episodes": 400}}).json()
+    assert arm["label"].startswith("0") and arm["set"] == {"gamma": 0.0} and arm["seeds"] == 1
+    assert len(arm["curve"]) == 21
+    whole = client.post("/api/rl/experiment", json={
+        "kind": "init", "seeds": 1, "params": {"episodes": 300}}).json()
+    assert whole["kind"] == "init" and len(whole["arms"]) == 3 and whole["base"]["episodes"] == 300
+    # an experiment trains many agents, so each one is kept short
+    capped = client.post("/api/rl/experiment", json={
+        "kind": "evidence", "arm": 0, "seeds": 9, "params": {"episodes": 10**9}}).json()
+    assert capped["seeds"] == 3
+    assert client.post("/api/rl/experiment", json={"kind": "zzz"}).status_code == 422
+    assert client.post("/api/rl/experiment", json={"kind": "gamma", "arm": 99}).status_code == 422
+    assert client.post("/api/rl/experiment", json={"kind": "gamma", "arm": "x"}).status_code == 422
 
 
 # ------------------------------------------------------------- seed data
@@ -302,6 +356,7 @@ def test_demo_reset_restores_first_run_state():
     assert body["ok"] and body["debt"]["score"] == DEBT_START
     assert client.get("/api/history").json()["entries"] == []
     assert client.get("/api/rl/table").json()["visits"] == 0
+    assert body["rl"]["policy"]["source"] == "prior"
     authors = {a["author"] for a in client.get("/api/blame").json()["authors"]}
     assert "junior_dev" in authors and "someone_new" not in authors
 

@@ -1,9 +1,13 @@
-"""Reinforcement Learning agent — tabular Q-learning over a rule-matrix prior.
+"""The RL agent as it runs in the gate.
 
-State space
------------
-A compact discrete state vector built from the scan outputs:
+What it is
+----------
+A table of action values Q(s, a) over a small discrete state, learned by
+temporal-difference control (rl_train) in a simulated release gate (rl_env),
+and used here to pick an action for a real push.
 
+State
+-----
   s = (risk_band, severity, blast_band, secrets, blame_band, branch_type)
 
   risk_band    : 0=low(0-24)  1=medium(25-49)  2=high(50-74)  3=critical(75-100)
@@ -13,52 +17,43 @@ A compact discrete state vector built from the scan outputs:
   blame_band   : 0=none  1=light(+1-9)  2=heavy(+10+)
   branch_type  : 0=feature  1=main/master  2=hotfix/release
 
-That gives 4×4×4×2×3×3 = 1 152 possible states.
+4*4*4*2*3*3 = 1,152 states.
 
-Action space (indices map to labels)
---------------------------------------
-  0 → PASS
-  1 → SUGGEST_FIX
-  2 → AUTO_FIX
-  3 → ALERT_TEAM
-  4 → STAGED_DEPLOY
-  5 → BLOCK_BUILD
+Actions: PASS, SUGGEST_FIX, AUTO_FIX, ALERT_TEAM, STAGED_DEPLOY, BLOCK_BUILD.
 
-Prior
------
-Every decision starts from a deterministic prior, so the agent never has to
-guess: the expert demonstration in _SEED if the state has one, otherwise the
-action the decision matrix (rule_action) returns for the exact input.
+Three layers decide
+-------------------
+1. The prior. With no trained policy deployed, and in every state the
+   training did not cover with enough samples, the agent returns a
+   hand-written answer: the expert example in _SEED if the state has one,
+   otherwise the decision matrix (rule_action). An untrained agent therefore
+   behaves exactly like the rules.
 
-Q-table
--------
-Stored in  backend/data/q_table.json  as a flat dict  "s_key|prior" → [q0..q5],
-where prior is the index of the prior action.  The bands above are coarser
-than the decision matrix's thresholds, so two inputs can share a state and
-still get different verdicts from the matrix; keeping the prior in the key
-means they never share a row.
+2. The trained policy. `deploy` installs a table learned in the simulator.
+   In a state it covers, the action with the highest learned value wins.
+   Actions the training sampled too rarely are not trusted: they are scored
+   below every action that was sampled enough.
 
-A row is created on first use with its prior action given a head start, so a
-row that has never been visited returns exactly the prior.  After that every
-call runs one Bellman update so the table keeps improving from live traffic —
-online RL.
+3. Verdicts from people. `feedback` records what a person said about a
+   decision (correct, too strict, too lenient, caused an incident) as a
+   preference per state and action that is added to the values above. This
+   is the only learning that happens while the gate runs, and it only
+   happens when somebody gives a verdict: there is no automatic reward.
 
-Action selection is greedy and deterministic.  Exploration is off by default
-(RL_EXPLORE, see config.py); when on, it adds a learning update for an action
-the agent did not take.  It never changes the action returned.
+Two safety rules are applied after all of that and cannot be learned away:
+an exposed secret always blocks, and an alert becomes a block when more than
+75% of sessions are in the blast radius.
+
+Everything is saved to backend/data/q_table.json.
 """
 from __future__ import annotations
 
 import json
 import logging
 import math
-import os
-import random
 import time
 from pathlib import Path
-from typing import Any
 
-from .. import config
 from .branches import MAIN, RELEASE, branch_kind
 
 log = logging.getLogger("mindmirror.rl")
@@ -77,7 +72,8 @@ ACTIONS: list[str] = [
 ]
 ACTION_IDX: dict[str, int] = {a: i for i, a in enumerate(ACTIONS)}
 
-# Least → most cautious. Only used to break exact ties between Q-values.
+# Least -> most cautious. Used to break exact ties between values, and to
+# decide which actions a "too strict" or "too lenient" verdict speaks about.
 _CAUTION: dict[str, int] = {
     a: i
     for i, a in enumerate(
@@ -85,22 +81,27 @@ _CAUTION: dict[str, int] = {
     )
 }
 
-# Hyperparameters
-ALPHA   = 0.15   # learning rate
-GAMMA   = 0.85   # discount factor (episode is 1 step, so this down-weights future a bit)
-EPS_MAX = 0.15   # max exploration rate (new table); only used when RL_EXPLORE is on
-EPS_MIN = 0.02   # floor as table matures
-EPS_DECAY_STEPS = 500  # visits to decay over
-PRIOR_Q = 2.0    # head start the prior action gets in a new row
+PRIOR_Q = 1.0            # value of the prior's action where no trained value applies (the others are 0)
+MIN_EVIDENCE = 10        # samples an action needs in training before its value is trusted here
+UNKNOWN_BELOW = 0.5      # an untrusted action is scored this far under the worst trusted one
+FEEDBACK_STEP = 0.4      # how far one verdict moves a preference
+FEEDBACK_CAP = 4.0       # and how far preferences can go in total
 
-# Q-table path — stored alongside the other data files
+# What a person can say about a decision.
+VERDICTS: dict[str, str] = {
+    "correct": "The decision was right",
+    "too_strict": "Too strict: the change was fine",
+    "too_lenient": "Too lenient: it should have been held back",
+    "incident": "It went out and caused an incident",
+}
+
+# Q-table path, stored alongside the other data files
 _HERE = Path(__file__).resolve().parent.parent
 Q_TABLE_PATH = _HERE / "data" / "q_table.json"
 
-# Bumped when the row layout changes; a file in any other format is ignored.
-# Format 1 (files with no "format" field) had no priors, so its rows hold
-# whatever a random first action happened to learn.
-TABLE_FORMAT = 2
+# Bumped when the layout changes; a file in any other format is ignored.
+# Formats 1 and 2 held values produced by an automatic, hand-written reward.
+TABLE_FORMAT = 3
 
 # ---------------------------------------------------------------------------
 # State discretisation
@@ -163,66 +164,10 @@ def _state_key(risk: dict, blast: dict, blame: dict, branch: str = "feature") ->
     return f"{rb},{sev},{bb},{sec},{blm},{brt}"
 
 # ---------------------------------------------------------------------------
-# Reward function
-# Used for Bellman updates (not shown to the user)
-# ---------------------------------------------------------------------------
-
-def _reward(action: str, risk: dict, blast: dict, branch: str = "feature") -> float:
-    """
-    How good `action` was for this push. Positive for a response that fits the
-    risk, negative for under- or over-reacting.
-
-    The same finding costs more to get wrong when more is exposed: on a
-    production or release branch, or when more than 75% of sessions are in
-    the blast radius. There the firmer responses earn more and waving the
-    change through costs more.
-
-    This function is a hand-written stand-in for real outcome feedback
-    (incidents, reverts, review verdicts). What the agent learns is only as
-    good as this signal.
-    """
-    score   = int(risk.get("risk_score", 0))
-    sev     = risk.get("severity", "low")
-    secrets = bool(risk.get("exposed_secrets"))
-    exposed = float(blast.get("user_impact_pct", 0)) > 75 or _branch_type(branch) != 0
-
-    sev_num = _severity_band(sev)   # 0-3
-
-    # --- hard-safety rewards / penalties ---
-    if secrets:
-        return 1.0 if action == "BLOCK_BUILD" else -1.0
-
-    if sev_num == 3 and score >= 75:          # critical + high score
-        return 1.0 if action == "BLOCK_BUILD" else -0.8
-
-    if sev_num >= 2 and score >= 60:          # high severity
-        if action == "BLOCK_BUILD": return 1.0 if exposed else 0.8
-        if action == "ALERT_TEAM":  return 0.5 if exposed else 0.8
-        if action == "SUGGEST_FIX": return 0.1 if exposed else 0.3
-        return -0.8 if exposed else -0.5
-
-    if score >= 40 or sev_num >= 1:           # medium risk
-        if exposed:
-            if action == "ALERT_TEAM":                  return 0.7
-            if action == "BLOCK_BUILD":                 return 0.5
-            if action in ("SUGGEST_FIX", "AUTO_FIX"):   return 0.4
-            if action == "PASS":                        return -0.8
-            return 0.0
-        if action in ("SUGGEST_FIX", "AUTO_FIX", "ALERT_TEAM"): return 0.6
-        if action == "PASS":                   return -0.7
-        return 0.1
-
-    # low risk — PASS / STAGED_DEPLOY are fine
-    if action in ("PASS", "STAGED_DEPLOY", "SUGGEST_FIX"): return 0.5
-    if action == "BLOCK_BUILD":                             return -0.4   # over-reaction
-    return 0.2
-
-# ---------------------------------------------------------------------------
 # Rule-matrix prior
 # ---------------------------------------------------------------------------
-# The deterministic decision matrix this agent replaced. It is the prior for
-# every state without an expert seed, and is usable on its own as the
-# rules-only baseline.
+# The deterministic decision matrix. It is the prior for every state without
+# an expert seed, and is usable on its own as the rules-only baseline.
 
 # (risk_min, risk_max, severity) → action; first match wins.
 _DECISION_TABLE: list[tuple[int, int, str, str]] = [
@@ -320,103 +265,210 @@ def _prior(state_key: str, risk: dict, blast: dict, blame: dict) -> tuple[int, s
         return seeded, "seed"
     return ACTION_IDX[rule_action(risk, blast, blame)], "rule"
 
-# ---------------------------------------------------------------------------
-# Q-table persistence
-# ---------------------------------------------------------------------------
-
-def _empty_q() -> list[float]:
-    return [0.0] * len(ACTIONS)
-
-def _load_table() -> tuple[dict[str, list[float]], int, dict[str, int]]:
-    """Return (q_table, visit_count, visits_per_row)."""
-    if Q_TABLE_PATH.exists():
-        try:
-            raw = json.loads(Q_TABLE_PATH.read_text(encoding="utf-8"))
-            if raw.get("format") == TABLE_FORMAT:
-                # "n" was added later; a table saved without it just starts counting.
-                rows = {k: int(v) for k, v in (raw.get("n") or {}).items()}
-                return raw.get("q", {}), int(raw.get("visits", 0)), rows
-            log.warning(
-                "rl: ignoring %s (table format %r, expected %d); starting from the priors",
-                Q_TABLE_PATH.name, raw.get("format"), TABLE_FORMAT,
-            )
-        except Exception:
-            pass
-    return {}, 0, {}
-
-def _save_table(q: dict[str, list[float]], visits: int, rows: dict[str, int]) -> None:
-    Q_TABLE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    Q_TABLE_PATH.write_text(
-        json.dumps(
-            {"format": TABLE_FORMAT, "q": q, "visits": visits, "n": rows},
-            separators=(",", ":"),
-        ),
-        encoding="utf-8",
-    )
 
 # ---------------------------------------------------------------------------
-# In-process cache (avoid file I/O on every request)
+# What the agent holds, and its file
 # ---------------------------------------------------------------------------
 
-_Q: dict[str, list[float]] = {}
-_N: dict[str, int] = {}      # decisions taken per row
-_VISITS: int = 0
+_POLICY: dict | None = None            # the deployed table: {"q", "n", "baseline", "meta"}
+_PREFS: dict[str, list[float]] = {}    # per state: what people's verdicts add to each action
+_VERDICTS: dict[str, int] = {}         # per state: verdicts received
+_SEEN: dict[str, dict] = {}            # per state met while running: {"n", "prior", "action"}
+_VISITS: int = 0                       # decisions taken
+_FEEDBACK: int = 0                     # verdicts received
 _DIRTY: bool = False
 _LOADED: bool = False
 
+
+def _row(value: object) -> list[float] | None:
+    if isinstance(value, list) and len(value) == len(ACTIONS):
+        try:
+            return [float(x) for x in value]
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _clean_policy(raw: object) -> dict | None:
+    """A deployed table as read from disk, or None if it is not usable."""
+    if not isinstance(raw, dict):
+        return None
+    q, n, baseline = raw.get("q"), raw.get("n"), raw.get("baseline")
+    if not (isinstance(q, dict) and isinstance(n, dict) and isinstance(baseline, dict)):
+        return None
+    out_q, out_n, out_base = {}, {}, {}
+    for key, values in q.items():
+        row, counts, base = _row(values), _row(n.get(key)), baseline.get(key)
+        if row is None or counts is None or not describe_state(key):
+            continue
+        if not isinstance(base, int) or not 0 <= base < len(ACTIONS):
+            continue
+        out_q[key], out_n[key], out_base[key] = row, [int(c) for c in counts], base
+    if not out_q:
+        return None
+    meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+    return {"q": out_q, "n": out_n, "baseline": out_base, "meta": meta}
+
+
+def _load() -> None:
+    global _POLICY, _PREFS, _VERDICTS, _SEEN, _VISITS, _FEEDBACK, _LOADED
+    _POLICY, _PREFS, _VERDICTS, _SEEN, _VISITS, _FEEDBACK = None, {}, {}, {}, 0, 0
+    _LOADED = True
+    if not Q_TABLE_PATH.exists():
+        return
+    try:
+        raw = json.loads(Q_TABLE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("format") != TABLE_FORMAT:
+            log.warning(
+                "rl: ignoring %s (table format %r, expected %d); starting from the rules",
+                Q_TABLE_PATH.name, raw.get("format") if isinstance(raw, dict) else None, TABLE_FORMAT,
+            )
+            return
+        _POLICY = _clean_policy(raw.get("policy"))
+        for key, values in (raw.get("prefs") or {}).items():
+            row = _row(values)
+            if row is not None and describe_state(key):
+                _PREFS[key] = row
+        _VERDICTS = {k: int(v) for k, v in (raw.get("verdicts") or {}).items() if describe_state(k)}
+        for key, seen in (raw.get("seen") or {}).items():
+            if describe_state(key) and isinstance(seen, dict):
+                _SEEN[key] = {
+                    "n": int(seen.get("n", 0)),
+                    "prior": int(seen.get("prior", 0)) % len(ACTIONS),
+                    "action": int(seen.get("action", 0)) % len(ACTIONS),
+                }
+        _VISITS = int(raw.get("visits", 0))
+        _FEEDBACK = int(raw.get("feedback", 0))
+    except Exception as exc:  # noqa: BLE001  (a damaged file must not stop the gate)
+        log.warning("rl: could not read %s (%s); starting from the rules", Q_TABLE_PATH.name, exc)
+        _POLICY, _PREFS, _VERDICTS, _SEEN, _VISITS, _FEEDBACK = None, {}, {}, {}, 0, 0
+
+
 def _ensure_loaded() -> None:
-    global _Q, _VISITS, _N, _LOADED
     if not _LOADED:
-        _Q, _VISITS, _N = _load_table()
-        _LOADED = True
+        _load()
+
+
+def _save() -> None:
+    global _DIRTY
+    try:
+        Q_TABLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        Q_TABLE_PATH.write_text(
+            json.dumps(
+                {
+                    "format": TABLE_FORMAT, "visits": _VISITS, "feedback": _FEEDBACK,
+                    "seen": _SEEN, "prefs": _PREFS, "verdicts": _VERDICTS, "policy": _POLICY,
+                },
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        _DIRTY = False
+    except Exception as exc:  # noqa: BLE001
+        log.warning("rl: could not save %s: %s", Q_TABLE_PATH.name, exc)
+
 
 def reset() -> None:
-    """Forget the in-memory table; the next decide() reloads Q_TABLE_PATH."""
-    global _Q, _N, _VISITS, _DIRTY, _LOADED
-    _Q, _N, _VISITS, _DIRTY, _LOADED = {}, {}, 0, False, False
+    """Forget the in-memory copy; the next call reloads Q_TABLE_PATH."""
+    global _POLICY, _PREFS, _VERDICTS, _SEEN, _VISITS, _FEEDBACK, _DIRTY, _LOADED
+    _POLICY, _PREFS, _VERDICTS, _SEEN = None, {}, {}, {}
+    _VISITS, _FEEDBACK, _DIRTY, _LOADED = 0, 0, False, False
+
 
 def forget() -> None:
-    """Delete everything learned: the saved table and the in-memory copy.
-    The next decision starts again from the priors."""
+    """Delete everything: the deployed policy, the verdicts and the counts,
+    in memory and on disk. The next decision comes from the rules again."""
     try:
         Q_TABLE_PATH.unlink(missing_ok=True)
     except OSError as exc:
         log.warning("rl: could not delete %s: %s", Q_TABLE_PATH.name, exc)
     reset()
 
-def _persist_if_needed() -> None:
-    global _DIRTY
-    if _DIRTY:
-        try:
-            _save_table(_Q, _VISITS, _N)
-            _DIRTY = False
-        except Exception as exc:
-            log.warning("rl: could not save Q-table: %s", exc)
 
 # ---------------------------------------------------------------------------
-# Core Q-learning update
+# Deploying a trained table
 # ---------------------------------------------------------------------------
 
-def _bellman_update(state_key: str, action_idx: int, reward: float) -> None:
-    """Single-step Q-learning update: Q(s,a) ← Q(s,a) + α(r + γ·max Q(s') - Q(s,a)).
-    
-    Because MindMirror decisions are single-step (no next state), s' is treated
-    as terminal and max Q(s') ≈ 0, simplifying to: Q(s,a) ← (1-α)Q(s,a) + α·r
+def deploy(q: dict[str, list[float]], counts: dict[str, list[int]],
+           baseline: dict[str, int], meta: dict | None = None) -> dict:
+    """Install a trained table as the live policy and save it.
+
+    `q[state]` are the learned action values, `counts[state]` the samples
+    behind each of them and `baseline[state]` the action the training itself
+    kept until it had evidence. Verdicts already given by people are kept.
     """
-    global _DIRTY
-    row = _Q.setdefault(state_key, _empty_q())
-    old = row[action_idx]
-    row[action_idx] = old + ALPHA * (reward + GAMMA * 0.0 - old)
-    _DIRTY = True
+    global _POLICY
+    _ensure_loaded()
+    policy = _clean_policy({"q": q, "n": counts, "baseline": baseline, "meta": dict(meta or {})})
+    if policy is None:
+        raise ValueError("the table holds no usable rows")
+    policy["meta"]["deployed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    policy["meta"]["states"] = sum(1 for key in policy["q"] if _trusted(policy, key) is not None)
+    _POLICY = policy
+    _save()
+    return policy_info()
 
-# ---------------------------------------------------------------------------
-# Policy: greedy, with optional exploration that only learns
-# ---------------------------------------------------------------------------
 
-def _epsilon() -> float:
-    """Decay ε from EPS_MAX → EPS_MIN as visits grow."""
-    t = min(_VISITS / EPS_DECAY_STEPS, 1.0)
-    return EPS_MAX + (EPS_MIN - EPS_MAX) * t
+def undeploy() -> dict:
+    """Back to the rules. Verdicts and counts are kept."""
+    global _POLICY
+    _ensure_loaded()
+    _POLICY = None
+    _save()
+    return policy_info()
+
+
+def policy_info() -> dict:
+    """Which policy is live, in a shape the UI can show."""
+    _ensure_loaded()
+    if _POLICY is None:
+        return {"source": "prior", "label": "Hand-written rules (no trained policy deployed)"}
+    meta = _POLICY["meta"]
+    return {"source": "trained", "label": _policy_label(meta), **meta}
+
+
+def _policy_label(meta: dict) -> str:
+    name = str(meta.get("algorithm_name") or "Trained policy")
+    episodes = meta.get("episodes")
+    return f"{name}, {episodes:,} simulated sprints" if isinstance(episodes, int) else name
+
+
+def _min_evidence(policy: dict) -> int:
+    try:
+        return max(MIN_EVIDENCE, int(policy["meta"].get("min_evidence", 0)))
+    except (TypeError, ValueError):
+        return MIN_EVIDENCE
+
+
+def _trusted(policy: dict, state_key: str) -> list[bool] | None:
+    """Which actions of this state have enough samples to be believed, or
+    None if the state is not covered (then the prior decides)."""
+    counts = policy["n"].get(state_key)
+    if counts is None:
+        return None
+    need = _min_evidence(policy)
+    if counts[policy["baseline"][state_key]] < need:
+        return None
+    return [c >= need for c in counts]
+
+
+def _scores(state_key: str, prior_idx: int) -> tuple[list[float], str, list[bool] | None]:
+    """(score per action, "trained" or "prior", which actions are trusted)."""
+    trusted = _trusted(_POLICY, state_key) if _POLICY is not None else None
+    if trusted is None:
+        scores = [0.0] * len(ACTIONS)
+        scores[prior_idx] = PRIOR_Q
+        source = "prior"
+    else:
+        row = _POLICY["q"][state_key]
+        floor = min(v for v, ok in zip(row, trusted) if ok) - UNKNOWN_BELOW
+        scores = [v if ok else floor for v, ok in zip(row, trusted)]
+        source = "trained"
+    prefs = _PREFS.get(state_key)
+    if prefs:
+        scores = [v + h for v, h in zip(scores, prefs)]
+    return scores, source, trusted
+
 
 def _greedy_action(row: list[float], prior_idx: int) -> int:
     """Index of the highest-valued action.
@@ -431,6 +483,7 @@ def _greedy_action(row: list[float], prior_idx: int) -> int:
     home = _CAUTION[ACTIONS[prior_idx]]
     return min(tied, key=lambda i: (abs(_CAUTION[ACTIONS[i]] - home), -_CAUTION[ACTIONS[i]]))
 
+
 def _enforce_overrides(action: str, risk: dict, blast: dict) -> str:
     """Hard safety overrides (non-negotiable, never learned away)."""
     if risk.get("exposed_secrets"):
@@ -439,8 +492,19 @@ def _enforce_overrides(action: str, risk: dict, blast: dict) -> str:
         return "BLOCK_BUILD"
     return action
 
+
+def _confidence(scores: list[float], chosen: int, source: str, hard_rule: bool) -> float:
+    """How sure the agent is: from how far its choice is ahead of the next
+    best action. A decision that only rests on the rules is capped."""
+    if hard_rule:
+        return 0.97
+    margin = scores[chosen] - max((v for i, v in enumerate(scores) if i != chosen), default=0.0)
+    value = 0.55 + 0.40 * (1.0 - math.exp(-max(0.0, margin) / 0.5))
+    return round(min(value, 0.80) if source == "prior" else value, 2)
+
+
 # ---------------------------------------------------------------------------
-# Public API — same contract as the old rule-based decide()
+# Deciding
 # ---------------------------------------------------------------------------
 
 def decide(
@@ -449,328 +513,217 @@ def decide(
     blame: dict,
     branch: str = "feature",
 ) -> dict:
-    """Return the RL agent's decision in the standard wire shape.
-
-    Compatible drop-in for the old deterministic rl_agent.decide(risk, blast, blame).
-    """
-    global _VISITS
+    """The RL agent's decision for one push, in the standard wire shape."""
+    global _VISITS, _DIRTY
 
     t0 = time.perf_counter()
     _ensure_loaded()
 
     state_key = _state_key(risk, blast, blame, branch)
     prior_idx, prior_source = _prior(state_key, risk, blast, blame)
-    row_key = f"{state_key}|{prior_idx}"
-    row = _Q.get(row_key)
-    if row is None:
-        # First use of this row: start from the prior, not from zeros.
-        row = _empty_q()
-        row[prior_idx] = PRIOR_Q
-        _Q[row_key] = row
+    scores, source, trusted = _scores(state_key, prior_idx)
 
-    # --- pick action: greedy, then the hard safety overrides ---
-    learned = ACTIONS[_greedy_action(row, prior_idx)]
+    learned_idx = _greedy_action(scores, prior_idx)
+    learned = ACTIONS[learned_idx]
     action = _enforce_overrides(learned, risk, blast)
-    action_idx = ACTION_IDX[action]
+    hard_rule = action != learned or bool(risk.get("exposed_secrets"))
 
-    # --- online Bellman update for the action taken ---
-    reward = _reward(action, risk, blast, branch)
-    _bellman_update(row_key, action_idx, reward)
-    _N[row_key] = _N.get(row_key, 0) + 1
-
-    # --- optional exploration: learn about one other action without taking it ---
-    if config.RL_EXPLORE and random.random() < _epsilon():
-        other = _enforce_overrides(random.choice(ACTIONS), risk, blast)
-        if other != action:
-            _bellman_update(row_key, ACTION_IDX[other], _reward(other, risk, blast, branch))
-
+    seen = _SEEN.setdefault(state_key, {"n": 0, "prior": prior_idx, "action": learned_idx})
+    seen["n"] += 1
+    seen["prior"], seen["action"] = prior_idx, ACTION_IDX[action]
     _VISITS += 1
-
-    # Persist asynchronously every 10 visits (avoid blocking the request)
+    _DIRTY = True
     if _VISITS % 10 == 0:
-        _persist_if_needed()
-
-    took = max(1, int((time.perf_counter() - t0) * 1000))
-
-    # Build human-readable reasoning
-    q_val   = row[action_idx]
-    conf    = _confidence(action, q_val, risk)
-    visits_here = _N[row_key]
+        _save()
 
     feats = describe_state(state_key)
-    seen = [
+    said = [
         f"risk {feats['risk']}", f"severity {feats['severity']}",
         f"blast radius {feats['blast']}", f"{feats['branch']} branch",
     ]
     if feats["secrets"] == "exposed":
-        seen.append("secrets exposed")
+        said.append("secrets exposed")
     if feats["blame"] != "no history":
-        seen.append(f"author history {feats['blame']}")
-    origin = "an expert example" if prior_source == "seed" else "the decision matrix"
+        said.append(f"author history {feats['blame']}")
+
     prior_name = ACTIONS[prior_idx]
-    if learned == prior_name:
-        learning = (
-            f"Starts from {prior_name} ({origin}); after {visits_here} "
-            f"visit{'' if visits_here == 1 else 's'} to this state its learned value is {q_val:.2f}."
+    origin = "an expert example" if prior_source == "seed" else "the decision matrix"
+    verdicts = _VERDICTS.get(state_key, 0)
+    if source == "trained":
+        meta = _POLICY["meta"]
+        runner = max((i for i in range(len(ACTIONS)) if i != learned_idx), key=scores.__getitem__)
+        why = (
+            f"Trained policy ({_policy_label(meta)}): {learned} has the highest learned value here, "
+            f"{scores[learned_idx]:.2f} against {scores[runner]:.2f} for {ACTIONS[runner]}."
+        )
+        if learned != prior_name:
+            why += f" The hand-written rules would say {prior_name}."
+    elif learned == prior_name:
+        why = (
+            f"{prior_name}, from {origin}. "
+            + ("The deployed policy has too few samples of this state to overrule the rules."
+               if _POLICY is not None else "No trained policy is deployed, so the rules decide.")
         )
     else:
-        learning = (
-            f"Started from {prior_name} ({origin}) but {visits_here} visits of reward "
-            f"feedback moved it to {learned} (value {row[ACTION_IDX[learned]]:.2f})."
-        )
+        why = f"The rules say {prior_name} ({origin}), but verdicts from people moved it to {learned}."
     notes: list[str] = []
+    if verdicts and source == "trained":
+        notes.append(f"Includes {verdicts} verdict{'' if verdicts == 1 else 's'} from people on this state.")
     if risk.get("exposed_secrets"):
         notes.append("Hard rule: exposed secrets always block.")
     elif action != learned:
         notes.append(
             f"Hard rule: a blast radius of {blast.get('user_impact_pct', 0)}% turns {learned} into {action}."
         )
-    if config.RL_EXPLORE:
-        notes.append(f"Exploration is on (ε={_epsilon():.2f}): it also learns about actions it did not take.")
-    reasoning = "State: " + ", ".join(seen) + ". " + learning + (" " + " ".join(notes) if notes else "")
+    reasoning = "State: " + ", ".join(said) + ". " + why + (" " + " ".join(notes) if notes else "")
+
+    if source == "trained":
+        meta = _POLICY["meta"]
+        model = f"rl/{meta.get('algorithm', 'trained')}@v3"
+        samples = _POLICY["n"][state_key]
+    else:
+        model = "rl/rules-prior@v3"
+        samples = None
 
     return {
         "action":     action,
-        "confidence": round(conf, 2),
+        "confidence": _confidence(scores, learned_idx, source, hard_rule),
         "reasoning":  reasoning,
-        "time_ms":    took,
-        "model":      f"rl/q-learning@v2 (visits={_VISITS})",
-        # What the agent saw and learned, so the decision can be inspected.
-        "state": {"key": state_key, "features": describe_state(state_key)},
-        "prior": {"action": ACTIONS[prior_idx], "source": prior_source},
-        "q_values": {a: round(row[i], 4) for i, a in enumerate(ACTIONS)},
-        "reward": reward,
-        "row_visits": _N[row_key],
+        "time_ms":    max(1, int((time.perf_counter() - t0) * 1000)),
+        "model":      model,
+        # What the agent saw and what it weighed, so the decision can be inspected.
+        "state": {"key": state_key, "features": feats},
+        "prior": {"action": prior_name, "source": prior_source},
+        "policy": {"source": source, "label": policy_info()["label"]},
+        "q_values": {a: round(scores[i], 4) for i, a in enumerate(ACTIONS)},
+        "trusted": {a: bool(trusted[i]) for i, a in enumerate(ACTIONS)} if trusted else None,
+        "samples": {a: int(samples[i]) for i, a in enumerate(ACTIONS)} if samples else None,
+        "preferences": {a: round(h, 2) for a, h in zip(ACTIONS, _PREFS.get(state_key, [])) if h} or None,
+        "learned_action": learned,
+        "learned_override": learned != prior_name,
+        "hard_rule": hard_rule,
+        "verdicts": verdicts,
+        "row_visits": seen["n"],
         "visits": _VISITS,
-        "learned_override": learned != ACTIONS[prior_idx],
-        "exploring": bool(config.RL_EXPLORE),
     }
 
 
+# ---------------------------------------------------------------------------
+# Learning from people's verdicts
+# ---------------------------------------------------------------------------
+
+def feedback(state_key: str, action: str, verdict: str, prior: str | None = None) -> dict:
+    """Record what a person said about the agent's `action` in `state_key`.
+
+    A verdict moves preferences, which are added to the action values:
+
+      correct       the action taken gains a step
+      too_strict    the action taken, and every stricter one, loses a step
+      too_lenient   the action taken, and every more lenient one, loses a step
+      incident      as too_lenient, with twice the step
+
+    So one verdict speaks about every action it implies something about, and
+    a single click rarely flips a decision that has a clear lead.
+    """
+    global _FEEDBACK
+    _ensure_loaded()
+    if not describe_state(state_key):
+        raise ValueError("unknown state")
+    if action not in ACTION_IDX:
+        raise ValueError("unknown action")
+    if verdict not in VERDICTS:
+        raise ValueError("unknown verdict")
+    if state_key.split(",")[3] == "1":
+        return {
+            "applied": False,
+            "message": "An exposed secret always blocks. That is a fixed safety rule, so verdicts do not change it.",
+        }
+
+    prior_idx = ACTION_IDX.get(prior or "", ACTION_IDX[action])
+    before = _greedy_action(_scores(state_key, prior_idx)[0], prior_idx)
+
+    prefs = _PREFS.setdefault(state_key, [0.0] * len(ACTIONS))
+    level = _CAUTION[action]
+    if verdict == "correct":
+        moves = {ACTION_IDX[action]: FEEDBACK_STEP}
+    else:
+        step = FEEDBACK_STEP * (2 if verdict == "incident" else 1)
+        stricter = verdict == "too_strict"
+        moves = {
+            i: -step for i, a in enumerate(ACTIONS)
+            if (_CAUTION[a] >= level if stricter else _CAUTION[a] <= level)
+        }
+    for i, change in moves.items():
+        prefs[i] = round(max(-FEEDBACK_CAP, min(FEEDBACK_CAP, prefs[i] + change)), 4)
+    _VERDICTS[state_key] = _VERDICTS.get(state_key, 0) + 1
+    _FEEDBACK += 1
+    _save()
+
+    scores, source, _trust = _scores(state_key, prior_idx)
+    after = _greedy_action(scores, prior_idx)
+    runner = max((i for i in range(len(ACTIONS)) if i != after), key=scores.__getitem__)
+    lead = scores[after] - scores[runner]
+    if after != before:
+        message = f"Noted. In this state the agent now prefers {ACTIONS[after]} over {ACTIONS[before]}."
+    elif verdict == "correct":
+        message = f"Noted. {ACTIONS[after]} is now ahead of {ACTIONS[runner]} by {lead:.2f}."
+    else:
+        message = (
+            f"Noted. {ACTIONS[after]} still leads {ACTIONS[runner]} by {lead:.2f}; "
+            "more verdicts like this one would change the decision."
+        )
+    return {
+        "applied": True,
+        "message": message,
+        "state": state_key,
+        "verdict": verdict,
+        "before": ACTIONS[before],
+        "after": ACTIONS[after],
+        "changed": after != before,
+        "source": source,
+        "q_values": {a: round(scores[i], 4) for i, a in enumerate(ACTIONS)},
+        "preferences": {a: prefs[i] for i, a in enumerate(ACTIONS) if prefs[i]},
+        "verdicts": _VERDICTS[state_key],
+    }
+
+
+# ---------------------------------------------------------------------------
+# What the agent has seen, for the screen
+# ---------------------------------------------------------------------------
+
 def snapshot(limit: int = 60) -> dict:
-    """The learned table in a shape a person can read: one entry per row the
-    agent has visited, most-visited first."""
+    """One entry per state the agent has met while running, most-met first."""
     _ensure_loaded()
     rows: list[dict] = []
-    for row_key, q in _Q.items():
-        state_key, _, prior = row_key.partition("|")
-        try:
-            prior_idx = int(prior)
-        except ValueError:
-            continue
-        greedy = _greedy_action(q, prior_idx)
+    for state_key, seen in _SEEN.items():
+        prior_idx = seen["prior"]
+        scores, source, _trust = _scores(state_key, prior_idx)
+        best = _greedy_action(scores, prior_idx)
         rows.append({
             "state": state_key,
             "features": describe_state(state_key),
             "prior": ACTIONS[prior_idx],
             "prior_source": "seed" if _SEED_ACTION.get(state_key) == prior_idx else "rule",
-            "best": ACTIONS[greedy],
-            "changed": greedy != prior_idx,
-            "q_values": {a: round(q[i], 4) for i, a in enumerate(ACTIONS)},
-            "visits": _N.get(row_key, 0),
+            "best": ACTIONS[best],
+            "changed": best != prior_idx,
+            "source": source,
+            "q_values": {a: round(scores[i], 4) for i, a in enumerate(ACTIONS)},
+            "visits": seen["n"],
+            "verdicts": _VERDICTS.get(state_key, 0),
         })
     rows.sort(key=lambda r: (-r["visits"], r["state"]))
     return {
         "visits": _VISITS,
+        "feedback": _FEEDBACK,
         "rows_seen": len(rows),
         "rows_changed": sum(1 for r in rows if r["changed"]),
+        "rows_trained": sum(1 for r in rows if r["source"] == "trained"),
         "state_space": 4 * 4 * 4 * 2 * 3 * 3,
         "actions": list(ACTIONS),
-        "exploring": bool(config.RL_EXPLORE),
-        "hyperparameters": {
-            "alpha": ALPHA, "gamma": GAMMA, "prior_q": PRIOR_Q,
-            "epsilon_max": EPS_MAX, "epsilon_min": EPS_MIN,
-            "epsilon_decay_steps": EPS_DECAY_STEPS,
+        "policy": policy_info(),
+        "settings": {
+            "prior_q": PRIOR_Q, "min_evidence": MIN_EVIDENCE,
+            "feedback_step": FEEDBACK_STEP, "feedback_cap": FEEDBACK_CAP,
         },
         "rows": rows[:limit],
     }
-
-
-# ---------------------------------------------------------------------------
-# Training run on synthetic pushes (never touches the live table)
-# ---------------------------------------------------------------------------
-
-_SIM_SEVERITY = (("low", 0.35), ("medium", 0.30), ("high", 0.25), ("critical", 0.10))
-_SIM_SCORE = {"low": (0, 39), "medium": (20, 64), "high": (35, 95), "critical": (40, 100)}
-_SIM_BLAST = ((0, 0.15), (19, 0.10), (31, 0.15), (45, 0.20), (67, 0.20), (100, 0.20))
-_SIM_BLAME = ((0, 0.70), (4, 0.15), (8, 0.10), (12, 0.05))
-_SIM_BRANCH = (("feature/sim", 0.60), ("main", 0.20), ("hotfix/sim", 0.20))
-
-
-def _pick(rng: random.Random, weighted: tuple) -> Any:
-    return rng.choices([v for v, _ in weighted], weights=[w for _, w in weighted])[0]
-
-
-def _synthetic_push(rng: random.Random) -> tuple[dict, dict, dict, str]:
-    """One made-up push with a realistic mix of severities, scores and context."""
-    severity = _pick(rng, _SIM_SEVERITY)
-    secrets = rng.random() < 0.06
-    lo, hi = _SIM_SCORE[severity]
-    score = rng.randint(lo, hi)
-    if secrets:
-        score = min(100, score + 50)
-    risk = {"risk_score": score, "severity": severity, "exposed_secrets": secrets}
-    blast = {"user_impact_pct": 100 if secrets else _pick(rng, _SIM_BLAST)}
-    blame = {"weight": _pick(rng, _SIM_BLAME)}
-    return risk, blast, blame, _pick(rng, _SIM_BRANCH)
-
-
-def simulate_training(episodes: int = 20000, seed: int = 7, explore_rate: float = 0.5,
-                      checkpoints: int = 40) -> dict:
-    """Run Q-learning on `episodes` synthetic pushes and report how the policy
-    changes. Works on its own tables: the live agent's table and the saved
-    file are not read or written.
-
-    Three agents see the same pushes:
-      priors only      never learns; every decision is the prior (the
-                       decision matrix or an expert example)
-      priors+learning  what is deployed: starts from the priors and learns
-      from scratch     no priors at all; starts by passing everything and
-                       has only the reward to go on
-
-    Each learning agent takes its greedy action (plus the hard safety
-    overrides) and learns from the reward, exactly as decide() does. With
-    probability `explore_rate` it also learns the reward of one action it did
-    not take, which is how an action better than the current one is found.
-
-    Per checkpoint, for each agent:
-      reward        the mean reward of the actions taken
-      optimal_rate  how often the action taken was one the reward function
-                    scores highest for that push
-    "Optimal" is with respect to this module's hand-written reward function.
-    """
-    episodes = max(100, min(200_000, int(episodes)))
-    explore_rate = max(0.0, min(1.0, float(explore_rate)))
-    step = max(1, episodes // max(1, checkpoints))
-    rng = random.Random(seed)
-    t0 = time.perf_counter()
-
-    q: dict[str, list[float]] = {}          # priors + learning
-    blank: dict[str, list[float]] = {}      # from scratch
-    visits: dict[str, int] = {}
-    example: dict[str, tuple[dict, dict, str]] = {}
-    curve: list[dict] = []
-    keys = ("r", "opt", "br", "bopt", "sr", "sopt")
-    win = dict.fromkeys(keys, 0.0)
-    totals = dict.fromkeys(keys, 0.0)
-    n_win = 0
-    pass_idx = ACTION_IDX["PASS"]
-
-    def learn(row: list[float], tie_break: int) -> float:
-        """One decision and its updates on `row`; returns the reward earned."""
-        action = _enforce_overrides(ACTIONS[_greedy_action(row, tie_break)], risk, blast)
-        reward = earned[action]
-        idx = ACTION_IDX[action]
-        row[idx] += ALPHA * (reward - row[idx])
-        if rng.random() < explore_rate:
-            other = _enforce_overrides(rng.choice(ACTIONS), risk, blast)
-            if other != action:
-                j = ACTION_IDX[other]
-                row[j] += ALPHA * (earned[other] - row[j])
-        return reward
-
-    for ep in range(1, episodes + 1):
-        risk, blast, blame, branch = _synthetic_push(rng)
-        state_key = _state_key(risk, blast, blame, branch)
-        prior_idx, _ = _prior(state_key, risk, blast, blame)
-        row_key = f"{state_key}|{prior_idx}"
-        # what each action earns here, after the hard overrides
-        earned = {a: _reward(_enforce_overrides(a, risk, blast), risk, blast, branch) for a in ACTIONS}
-        best = max(earned.values())
-
-        row = q.get(row_key)
-        if row is None:
-            row = _empty_q()
-            row[prior_idx] = PRIOR_Q
-            q[row_key] = row
-            example[row_key] = (risk, blast, branch)
-        reward = learn(row, prior_idx)
-        visits[row_key] = visits.get(row_key, 0) + 1
-
-        scratch_reward = learn(blank.setdefault(state_key, _empty_q()), pass_idx)
-        base_reward = earned[_enforce_overrides(ACTIONS[prior_idx], risk, blast)]
-
-        for key, value in (("r", reward), ("br", base_reward), ("sr", scratch_reward)):
-            win[key] += value
-        win["opt"] += reward >= best - 1e-9
-        win["bopt"] += base_reward >= best - 1e-9
-        win["sopt"] += scratch_reward >= best - 1e-9
-        n_win += 1
-        if ep % step == 0 or ep == episodes:
-            curve.append({
-                "episode": ep,
-                "reward": round(win["r"] / n_win, 4),
-                "optimal_rate": round(win["opt"] / n_win, 4),
-                "baseline_reward": round(win["br"] / n_win, 4),
-                "baseline_optimal_rate": round(win["bopt"] / n_win, 4),
-                "scratch_reward": round(win["sr"] / n_win, 4),
-                "scratch_optimal_rate": round(win["sopt"] / n_win, 4),
-            })
-            for k in keys:
-                totals[k] += win[k]
-            win = dict.fromkeys(keys, 0.0)
-            n_win = 0
-
-    changes: list[dict] = []
-    for row_key, row in q.items():
-        state_key, _, prior = row_key.partition("|")
-        prior_idx = int(prior)
-        learned_idx = _greedy_action(row, prior_idx)
-        if learned_idx == prior_idx:
-            continue
-        risk, blast, branch = example[row_key]
-        before = _enforce_overrides(ACTIONS[prior_idx], risk, blast)
-        after = _enforce_overrides(ACTIONS[learned_idx], risk, blast)
-        if before == after:
-            continue                       # the hard override makes them the same decision
-        changes.append({
-            "state": state_key,
-            "features": describe_state(state_key),
-            "prior": before,
-            "prior_source": "seed" if _SEED_ACTION.get(state_key) == prior_idx else "rule",
-            "learned": after,
-            "prior_reward": _reward(before, risk, blast, branch),
-            "learned_reward": _reward(after, risk, blast, branch),
-            "more_cautious": _CAUTION[after] > _CAUTION[before],
-            "visits": visits.get(row_key, 0),
-        })
-    changes.sort(key=lambda c: -c["visits"])
-
-    first, last = curve[0], curve[-1]
-    return {
-        "episodes": episodes,
-        "seed": seed,
-        "explore_rate": explore_rate,
-        "curve": curve,
-        "states_seen": len(blank),
-        "state_space": 4 * 4 * 4 * 2 * 3 * 3,
-        "rows_changed": len(changes),
-        "changes": changes[:10],
-        "learning": {
-            "start": first["optimal_rate"], "end": last["optimal_rate"],
-            "reward": round(totals["r"] / episodes, 4),
-        },
-        "scratch": {
-            "start": first["scratch_optimal_rate"], "end": last["scratch_optimal_rate"],
-            "reward": round(totals["sr"] / episodes, 4),
-        },
-        "baseline": {
-            "optimal_rate": round(totals["bopt"] / episodes, 4),
-            "reward": round(totals["br"] / episodes, 4),
-        },
-        "hyperparameters": {"alpha": ALPHA, "gamma": GAMMA, "prior_q": PRIOR_Q},
-        "took_ms": int((time.perf_counter() - t0) * 1000),
-    }
-
-
-def _confidence(action: str, q_val: float, risk: dict) -> float:
-    """Map Q-value → [0, 1] confidence using a sigmoid."""
-    if risk.get("exposed_secrets") or action == "BLOCK_BUILD":
-        base = 0.90
-    elif action == "PASS" and int(risk.get("risk_score", 0)) < 20:
-        base = 0.88
-    else:
-        base = 0.75
-    # Sigmoid boost/dip around the seed value of 2.0
-    boost = 1 / (1 + math.exp(-(q_val - 1.0)))  # 0.27 → 0.73 → 0.88 for q in [0,2,4]
-    return round(min(0.98, base * 0.6 + boost * 0.4), 3)
