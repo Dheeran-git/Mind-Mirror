@@ -157,7 +157,7 @@ answer.
 | Command | What it does |
 |---|---|
 | `npm run setup` | One-time install. Safe to run again |
-| `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, OSV and GitHub |
+| `npm run preflight` | Checks Python, packages, `.env`, ports, Claude, the five scenarios, RL training, OSV and GitHub |
 | `npm run dev` | Backend (auto-reload) and frontend dev server |
 | `npm run build` then `npm run start` | Production build served by the backend alone on http://localhost:8000 |
 | `npm test` | The backend test suite (542 tests, no network or key needed) |

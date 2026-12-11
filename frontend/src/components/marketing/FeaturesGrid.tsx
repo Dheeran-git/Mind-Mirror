@@ -15,7 +15,7 @@ const FEATURES = [
   {
     icon: Sparkles,
     title: "Dual-agent architecture",
-    body: "A Q-learning agent that sees only the scanner's numbers, and an LLM agent that reads the code itself. Two independent views of every push.",
+    body: "A reinforcement-learning agent, trained in a simulated release gate, that sees only the scanner's numbers, and an LLM agent that reads the code itself. Two independent views of every push.",
   },
   {
     icon: MessageSquare,

@@ -258,6 +258,36 @@ async def check_scenarios() -> None:
             rl_agent.reset()
 
 
+def check_rl() -> None:
+    """Train the RL agent briefly in its simulated gate, in a sandbox."""
+    from backend.engines import rl_agent, rl_train
+
+    section("RL agent")
+    try:
+        report = rl_train.train({"episodes": 20000}, detail=False).report
+    except Exception as e:  # noqa: BLE001
+        say(FAIL, f"Training raised {type(e).__name__}", str(e)[:300])
+        return
+    final, refs = report["final"], report["references"]
+    learned, rules, best = final["reward_per_push"], refs["rules"]["reward_per_push"], refs["optimal"]["reward_per_push"]
+    detail = (
+        f"reward per push {learned:.3f}; the hand-written rules earn {rules:.3f}, "
+        f"the exact optimum is {best:.3f}"
+    )
+    if learned <= rules:
+        say(FAIL, "Training did not improve on the rules", detail)
+    elif report["took_ms"] > 15000:
+        say(WARN, f"Training works but is slow here: 20,000 sprints took {report['took_ms'] / 1000:.0f} s", detail
+            + "\n         In the RL lab choose 20,000 sprints, and 10,000 per run for experiments.")
+    else:
+        say(OK, f"Training works: 20,000 simulated sprints in {report['took_ms']} ms", detail)
+    info = rl_agent.policy_info()
+    say(OK, "Gate is running: " + (info["label"] if info["source"] == "trained"
+                                   else "the hand-written rules (no trained policy deployed)"),
+        "Train and deploy a policy in the RL lab tab; `npm run reset-demo` brings the rules back."
+        if info["source"] == "prior" else "`npm run reset-demo` brings the hand-written rules back.")
+
+
 async def check_dependency_data() -> None:
     from backend.engines import sca
 
@@ -334,6 +364,7 @@ async def _run(args: argparse.Namespace) -> None:
     if not args.offline and not args.no_llm:
         await check_claude()
     await check_scenarios()
+    check_rl()
     if not args.offline:
         await check_dependency_data()
         await check_github()

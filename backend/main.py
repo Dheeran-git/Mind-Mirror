@@ -314,11 +314,28 @@ def _rl_references() -> dict:
     return _RL_REFERENCES
 
 
+# Training is CPU-bound and takes seconds. One run at a time keeps a burst of
+# requests from occupying every core; the others wait their turn briefly.
+_RL_TRAINING = threading.Lock()
+
+
+def _training_slot() -> None:
+    if not _RL_TRAINING.acquire(timeout=45):
+        raise HTTPException(
+            status_code=429,
+            detail="Another training run is still in progress on this server. Try again in a moment.",
+        )
+
+
 @app.post("/api/rl/train")
 def rl_train_run(body: dict = Body(default={})) -> dict:
     """Train an agent in the simulated gate and return its learning curve.
     A sandbox: the live agent changes only when the run is deployed."""
-    run = rl_train.train(body, detail=body.get("detail", True) is not False)
+    _training_slot()
+    try:
+        run = rl_train.train(body, detail=body.get("detail", True) is not False)
+    finally:
+        _RL_TRAINING.release()
     rl_train.remember(run)
     return run.report
 
@@ -365,12 +382,17 @@ def rl_experiment(body: dict = Body(default={})) -> dict:
     # An experiment trains many agents: keep each one short.
     params = {**params, "episodes": min(_as_int(params.get("episodes"), 30000), 60000)}
     seeds = max(1, min(3, _as_int(body.get("seeds"), 3)))
-    if body.get("arm") is None:
-        return rl_train.experiment(kind, params, seeds)
-    arm = _as_int(body.get("arm"), -1)
-    if not 0 <= arm < len(rl_train.SWEEPS[kind]["arms"]):
+    whole = body.get("arm") is None
+    arm = -1 if whole else _as_int(body.get("arm"), -1)
+    if not whole and not 0 <= arm < len(rl_train.SWEEPS[kind]["arms"]):
         raise HTTPException(status_code=422, detail="That experiment has no such arm.")
-    return rl_train.run_arm(kind, arm, params, seeds)
+    if whole:                                   # every arm in one request: shorter runs still
+        params["episodes"] = min(params["episodes"], 20000)
+    _training_slot()
+    try:
+        return rl_train.experiment(kind, params, seeds) if whole else rl_train.run_arm(kind, arm, params, seeds)
+    finally:
+        _RL_TRAINING.release()
 
 
 def _as_int(value: object, default: int) -> int:
