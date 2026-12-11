@@ -404,7 +404,7 @@ seed 7), scored exactly:
 - Q-learning, 200,000 sprints, 2697 ms: 0.568 per push (97.8% of the exact optimum), 2.5 incidents and 11.6 blocks per 100 pushes, 91% of decisions matching the optimum, value error 0.05.
 
 The hand-written rules earn 0.460 and the exact optimum is 0.581, so
-60,000 simulated sprints (under one second) close 84% of the gap between
+60,000 simulated sprints (about a second) close 84% of the gap between
 the rules and the best possible. The learned policy blocks fewer safe
 changes than the rules (1.4 against 3.6 per 100 pushes) and loses less to
 incidents (0.107 against 0.154 per push). Its values are within 0.09 of the
