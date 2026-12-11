@@ -149,8 +149,9 @@ Real, computed from the input every time:
 Illustrative, and labelled as such in [PROJECT.md §24](PROJECT.md#24-limits--honest-caveats):
 the blast radius (a fixed nine-service map), deployment windows and rollback
 plans (generated plans; nothing is deployed), risk debt, the seeded author
-history, the RL agent's hand-written reward, and scenario 3's scripted LLM
-answer.
+history, the simulated release gate the RL agent is trained in (its
+probabilities and costs are stated assumptions), and scenario 3's scripted
+LLM answer.
 
 ## Commands
 
@@ -208,12 +209,26 @@ Run `npm run preflight` first: it names the problem and the fix.
 | The Security report says *offline snapshot* | OSV.dev could not be reached. Results come from the bundled advisories |
 | "Cannot reach the MindMirror backend" in the app | The backend stopped. Look at the terminal running `npm run dev` |
 | GitHub sign-in is missing | `GITHUB_CLIENT_ID` is not set, or Device Flow is not enabled on the OAuth app |
+| RL lab: *That training run is no longer in memory* | The backend restarted since the run (in `npm run dev` it restarts whenever a backend file is saved). Press *Train* again, then *Deploy to the gate* |
+| RL lab: training or an experiment feels slow | Choose 20,000 sprints, and for experiments 10,000 sprints per run or fewer seeds. Preflight reports how long training takes on this machine |
+| The RL agent's answers changed after a deploy | That is the trained policy at work. *Back to the rules* in the RL lab, or `npm run reset-demo`, restores the hand-written rules |
 
 ## Tests and evaluation
 
 `npm test` runs 542 tests: the scanner on some 130 vulnerable and benign
-snippets, the decision rules, the RL agent, the request shapes sent to Claude,
-dependency lookups, code quality, the HTTP surface and settings handling.
+snippets, the decision rules, the RL environment (its bookkeeping, its exact
+solution, sampling against the exact evaluation), the learners, the RL agent
+in the gate (deploying, evidence, safety rules, verdicts), the request shapes
+sent to Claude, dependency lookups, code quality, the HTTP surface and
+settings handling.
+
+**Continuous integration.** Every push to `main` and every pull request that
+changes more than documentation runs
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Windows and Linux:
+`npm run setup`, the test suite, the TypeScript check and production build,
+the preflight, live checks against OSV.dev and the GitHub API, and a probe of
+the running server that analyses a push, then trains, deploys, gives a
+verdict to and resets the RL agent over HTTP.
 
 `eval/` holds an evaluation kit for measuring decisions on 160 real
 vulnerable/fixed Python functions from the CleanVul dataset, a labelling page
@@ -227,6 +242,7 @@ LLM. See [eval/README.md](eval/README.md). The scanner-only baselines are in
 backend/
   main.py                 routes, the pipeline, the final-decision rule
   preflight.py            `npm run preflight`
+  rl_report.py            `npm run rl-report`: every RL result as tables
   config.py · schemas.py  settings · request and response models
   engines/
     risk_engine.py        scanner: rules, scoring
@@ -246,11 +262,13 @@ backend/
   data/scenarios.json     the five demo scenarios
   tests/                  542 tests
 frontend/src/
-  pages/                  landing page · analyzer and its ten tabs
-  components/analyzer/    decision banner, flow graph, agents, debate, RL table, …
+  pages/                  landing page · analyzer and its eleven tabs
+  components/analyzer/    decision banner, flow graph, agents, debate, RL agent card, …
+  components/rl/          the RL lab's learning curve, experiment plot and policy map
   lib/                    API clients, types, examples, auth
 eval/                     evaluation kit (dataset, runner, labelling page, results)
-scripts/                  cross-platform launchers behind the npm commands
+scripts/                  cross-platform launchers behind the npm commands; the CI checks
+.github/workflows/ci.yml  the same checks on Windows and Linux for every code push
 ```
 
 ## Design
