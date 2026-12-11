@@ -85,9 +85,13 @@ Saving a variable redeploys the service.
 - Every new commit on `main` re-deploys automatically (that's what
   `autoDeploy: true` in `render.yaml` does).
 - **State does not survive a redeploy or a restart.** The decision log,
-  risk debt, author history and the RL agent's table are files on the
-  container's disk; each fresh container starts from the seeded first-run
-  state.
+  risk debt, author history and the RL agent's deployed policy and verdicts
+  are files on the container's disk; each fresh container starts from the
+  seeded first-run state, with the RL agent on the hand-written rules.
+- **The RL lab trains on the server.** A run that takes a second on a laptop
+  takes several on the free tier's shared CPU. The server trains one run at
+  a time and answers "try again in a moment" if a second request would wait
+  too long.
 - The server only serves files from the built frontend. A request for
   anything else (`/..%2f.env`, source files) gets the app page.
 - To rotate the API key: **Dashboard → your service → Environment → edit

@@ -149,7 +149,7 @@ API.
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                        Frontend (React)                          │
-│   Landing page + scenarios      Analyzer /app (ten tabs)         │
+│   Landing page + scenarios      Analyzer /app (eleven tabs)      │
 │   AuthProvider (GitHub token)   AnalyzerStore (repo, scan, log)  │
 └───────────────────────────────┬──────────────────────────────────┘
                                 │ fetch /api/*
@@ -1143,7 +1143,7 @@ key the endpoint answers with an error; it never makes findings up.
 
 ## 18. Frontend tabs — every page explained
 
-The analyzer at `/app` is a single page with ten tabs chosen by the URL
+The analyzer at `/app` is a single page with eleven tabs chosen by the URL
 hash. Signed out, it opens on the Playground. Signed in, the repository
 picker in the top bar starts a commit analysis, a repository scan and a
 deployments lookup at once, and every repository tab reads the results
@@ -1284,7 +1284,7 @@ built frontend itself.
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/api/health` | LLM on or off and which model, whether it reads code, scenario mode, GitHub sign-in, RL exploration |
+| `GET` | `/api/health` | LLM on or off and which model, whether it reads code, scenario mode, GitHub sign-in, whether the RL agent follows the rules or a trained policy |
 | `GET` | `/api/scenarios` | The five demo scenarios |
 | `POST` | `/api/analyze` | The full pipeline on one piece of code |
 | `POST` | `/api/analyze/sarif` | The same pipeline on another scanner's SARIF report |
@@ -1299,7 +1299,7 @@ built frontend itself.
 | `GET` | `/api/debt` · `POST` `/api/debt/reset` | Risk debt |
 | `GET` | `/api/blame` | Author history |
 | `GET` | `/api/history` · `POST` `/api/history/clear` | Decision log |
-| `POST` | `/api/demo/reset` | History, debt, authors and RL table back to first-run state |
+| `POST` | `/api/demo/reset` | History, debt and authors back to first-run state; the RL agent back on the rules |
 
 ### With a GitHub token (`Authorization: Bearer …`)
 
@@ -1328,7 +1328,7 @@ interface AnalyzeResponse {
   graph: FlowGraph;             // §11
   blast: BlastRadius;           // §12
   blame: BlameIntel;            // §16
-  rl: AgentDecision;            // §7  (+ state, prior, q_values, reward, visits)
+  rl: AgentDecision;            // §7  (+ state, prior, policy, q_values, samples, verdicts, visits)
   llm: AgentDecision;           // §8  (+ read_code, note)
   debate: DebateResult;         // §9  (+ rule, agent_action)
   agent_action: Action;         // the arbiter's verdict
@@ -1355,12 +1355,14 @@ mindmirror/
 ├── README.md · PROJECT.md · DEPLOY.md
 ├── .env.example                    # every setting, explained
 ├── Dockerfile · render.yaml        # single-container deployment
-├── scripts/                        # cross-platform launchers behind the npm commands
+├── .github/workflows/ci.yml        # setup, tests, build, preflight and live checks on Windows and Linux
+├── scripts/                        # cross-platform launchers behind the npm commands; ci_*.py are the CI's live checks and server probe
 ├── scripts_smoke.py                # the five scenarios against a running backend
 │
 ├── backend/
 │   ├── main.py                     # routes, the pipeline, final_decision()
 │   ├── preflight.py                # `npm run preflight`
+│   ├── rl_report.py                # `npm run rl-report`: every RL result as tables
 │   ├── config.py                   # settings (.env in any encoding)
 │   ├── schemas.py                  # request and response models, input limits
 │   ├── requirements.txt · requirements-dev.txt
@@ -1401,7 +1403,7 @@ mindmirror/
         ├── App.tsx · main.tsx      # routes (/ and /app), providers
         ├── styles/                 # tokens.css · globals.css
         ├── lib/                    # api · github · auth · analyzerStore · types · examples
-        ├── components/             # ui · auth · layout · marketing · analyzer
+        ├── components/             # ui · auth · layout · marketing · analyzer · rl (the RL lab's charts and policy map)
         └── pages/
             ├── Marketing.tsx
             ├── Analyzer.tsx        # tab router
@@ -1466,11 +1468,37 @@ npm run start         # everything on http://localhost:8000
 npm test              # 542 backend tests; no key or network needed
 npm run typecheck     # TypeScript
 npm run test:scenarios   # the five scenarios against the running backend
-npm run reset-demo    # first-run state: empty log, debt 28, seeded authors, untrained RL
+npm run reset-demo    # first-run state: empty log, debt 28, seeded authors, RL agent back on the rules
+npm run rl-report     # every RL result as Markdown tables (§7.4); takes about a minute
 ```
 
 Tests never touch `backend/data/` (they use a temporary directory) and
 never call Claude, even when `.env` holds a key.
+
+The RL work has its own three files: `test_rl_env.py` (the simulation's
+bookkeeping, that `solve` returns a fixed point of the Bellman equation,
+that sampling agrees with the exact evaluation, and the claims of §7),
+`test_rl_train.py` (the learners improve on the rules, are reproducible,
+every algorithm learns, and a run deploys to exactly the policy that was
+evaluated) and `test_rl_agent.py` (the rules by default, evidence, safety
+rules that cannot be learned away, verdicts, persistence).
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull
+request that changes more than Markdown files, on `windows-latest` and
+`ubuntu-latest`:
+
+1. `npm run setup`, `npm test`, `npm run typecheck`, the production build;
+2. `npm run preflight -- --no-llm` (no key is stored in CI);
+3. `scripts/ci_live_checks.py`: a live OSV.dev lookup and a real
+   repository scan through the GitHub API;
+4. the production server is started and `scripts/ci_probe_server.py` calls
+   it over HTTP: the page, an analysis that must block a leaked key, the
+   scenarios, the RL lab's train → deploy → verdict → reset round trip,
+   and the paths that must not serve project files.
+
+Each step's result lines are attached to the run as annotations.
 
 ### Evaluation kit
 
@@ -1561,9 +1589,13 @@ None of these has been checked against real incidents.
 - **Risk debt** — hand-set increments and a fixed threshold.
 - **Author history** — seeded with five demo authors; real pushes are
   added to it.
-- **The RL reward** — hand-written. The agent learns to agree with that
-  function, not with what happened in production. The training curves show
-  the learning works; they do not show the reward is right.
+- **The RL environment** — a simulation. Its probabilities and costs are
+  stated assumptions (§7.1), so the agent learns the optimum of that
+  simulation, not of a real pipeline. The learning curves show that the
+  learning works; they do not show that the simulation is right.
+- **Verdicts on RL decisions** — recorded and acted on, but nobody has yet
+  used them on a real team, so how well a few clicks steer the agent in
+  practice is untested.
 - **Scenario 3's LLM answer** — scripted (§8), labelled so on screen, and
   not evidence about any model.
 - **The simulator** — a few rules that stand in for the LLM when there is
@@ -1574,7 +1606,9 @@ None of these has been checked against real incidents.
 On 160 real functions from the CleanVul dataset (80 vulnerable, 80 fixed),
 with no LLM involved, the scanner reports a finding on 12 of the 80
 vulnerable functions and on 4 of the 80 fixed ones, and the scanner-only
-and RL-only setups let 85% and 86% of the vulnerable versions through. Of
+and RL-only setups let 85% and 86% of the vulnerable versions through
+(RL-only here is the RL agent with no trained policy deployed, which
+returns the hand-written rules). Of
 eight variants of the obfuscated-execution trick, the scanner misses one.
 Those functions are real fixes from real projects, many of them logic
 errors that no pattern can see — which is the reason an agent that reads
